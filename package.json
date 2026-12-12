@@ -1,0 +1,19 @@
+{
+  "name": "agent-hub",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "test": "tsx --tsconfig web/tsconfig.json --test --test-concurrency=1 \"server/test/*.test.ts\" \"web/test/*.test.tsx\"",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:web": "npm --workspace=web run dev",
+    "build": "npm --workspace=web run build && npm --workspace=server run build",
+    "start": "npm --workspace=server run start"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2"
+  }
+}
