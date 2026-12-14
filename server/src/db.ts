@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS task_siyuan (
   notebook_id TEXT NOT NULL,
   doc_id TEXT,
   pending_create TEXT,
+  pending_replacement TEXT,
   last_pushed_digest TEXT,
   last_pushed_input_digest TEXT,
   pulled_path TEXT,
@@ -271,7 +272,7 @@ function addMissingColumns(database: DatabaseSync, table: string, definitions: R
 }
 
 writeTransaction(db, () => {
-  addMissingColumns(db, 'task_siyuan', { last_pushed_input_digest: 'TEXT' });
+  addMissingColumns(db, 'task_siyuan', { last_pushed_input_digest: 'TEXT', pending_replacement: 'TEXT' });
 });
 
 /** 完整对象名可以由 SHA-1 或 SHA-256 仓库产生。 */
@@ -598,7 +599,8 @@ function mapTask(row: Record<string, unknown>): TaskRecord {
   };
 }
 
-const siyuanBindingColumns = 'base_url, notebook_id, doc_id, pending_create, last_pushed_digest, last_pushed_input_digest';
+const siyuanBindingColumns = 'base_url, notebook_id, doc_id, pending_create, pending_replacement, ' +
+  'last_pushed_digest, last_pushed_input_digest';
 
 function mapSiyuanBinding(row: Record<string, unknown>): SiyuanTaskBinding {
   return {
@@ -606,6 +608,7 @@ function mapSiyuanBinding(row: Record<string, unknown>): SiyuanTaskBinding {
     notebookId: String(row.notebook_id),
     docId: row.doc_id === null ? null : String(row.doc_id),
     pendingCreate: row.pending_create === null ? null : JSON.parse(String(row.pending_create)),
+    ...(row.pending_replacement == null ? {} : { pendingReplacement: JSON.parse(String(row.pending_replacement)) }),
     lastPushedDigest: row.last_pushed_digest === null ? null : String(row.last_pushed_digest),
     lastPushedInputDigest: row.last_pushed_input_digest == null ? null : String(row.last_pushed_input_digest),
   };
@@ -634,12 +637,13 @@ function writeSiyuanBinding(
   const sameDoc = 'task_siyuan.base_url = excluded.base_url AND task_siyuan.doc_id = excluded.doc_id';
   const row = db.prepare(`
     INSERT INTO task_siyuan (task_id, ${siyuanBindingColumns})
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (task_id) DO UPDATE SET
       base_url = excluded.base_url,
       notebook_id = excluded.notebook_id,
       doc_id = excluded.doc_id,
       pending_create = excluded.pending_create,
+      pending_replacement = excluded.pending_replacement,
       last_pushed_digest = excluded.last_pushed_digest,
       last_pushed_input_digest = excluded.last_pushed_input_digest,
       pulled_path = CASE WHEN ${sameDoc} THEN task_siyuan.pulled_path END,
@@ -653,6 +657,7 @@ function writeSiyuanBinding(
     notebookId,
     binding.docId?.trim() || null,
     binding.pendingCreate === null ? null : JSON.stringify(binding.pendingCreate),
+    binding.pendingReplacement == null ? null : JSON.stringify(binding.pendingReplacement),
     binding.lastPushedDigest,
     binding.lastPushedInputDigest ?? null
   );

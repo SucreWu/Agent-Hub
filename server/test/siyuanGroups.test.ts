@@ -47,6 +47,7 @@ const createdDocs: Array<{ notebook: string; id: string; title: string; markdown
 let unavailableLocations = 0;
 let unavailableTitles = 0;
 let delayNewDocIndex = false;
+let failedCreate: '异文' | '并发占用' | null = null;
 
 async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -93,7 +94,14 @@ const remote = createServer(async (request, response) => {
     }
     case '/api/filetree/createDocByParent': {
       const title = (body.title as { text: string }).text;
-      createdDocs.push({ notebook: String(body.notebook), id: String(body.id), title, markdown: String(body.markdown) });
+      if (failedCreate === '并发占用') {
+        createdDocs.push({ notebook: String(body.notebook), id: 'concurrent-doc', title, markdown: '并发文档正文' });
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ code: -1, data: { reason: 'planChanged' } }));
+        return;
+      }
+      const markdown = failedCreate === '异文' ? '创建后的其他正文' : String(body.markdown);
+      createdDocs.push({ notebook: String(body.notebook), id: String(body.id), title, markdown });
       if (delayNewDocIndex) {
         unavailableLocations = 1;
         unavailableTitles = 1;
@@ -110,6 +118,11 @@ const remote = createServer(async (request, response) => {
     case '/api/export/exportMdContent': {
       const doc = createdDocs.find((item) => item.id === body.id)!;
       data = { hPath: `/${doc.title}`, content: doc.markdown };
+      break;
+    }
+    case '/api/block/getBlockKramdown': {
+      const doc = createdDocs.find((item) => item.id === body.id)!;
+      data = { id: doc.id, kramdown: doc.markdown };
       break;
     }
     case '/api/block/updateBlock': {
@@ -149,6 +162,7 @@ beforeEach(() => {
   unavailableLocations = 0;
   unavailableTitles = 0;
   delayNewDocIndex = false;
+  failedCreate = null;
   db.prepare('DELETE FROM settings').run();
   db.prepare('DELETE FROM tasks').run();
   db.prepare('DELETE FROM repos').run();
@@ -374,6 +388,9 @@ test('单条和批量 force 校验、覆盖及 409 冲突结果符合接口契�
     assert.equal((await batchSync([task.id], 'push', value)).statusCode, 400);
   }
   assert.equal((await batchSync([task.id], 'pull', true)).statusCode, 400);
+  assert.equal((await app.inject({
+    method: 'POST', url: `/api/tasks/${task.id}/siyuan/pull`, headers: sameOrigin(), payload: { force: true },
+  })).statusCode, 400);
   assert.equal(calls.length, 0);
 
   const notebook = openGroups[1].id;
@@ -387,7 +404,8 @@ test('单条和批量 force 校验、覆盖及 409 冲突结果符合接口契�
   const conflict = await batchSync([task.id]);
   assert.equal(conflict.statusCode, 200, conflict.body);
   assert.deepEqual(conflict.json(), { results: [{
-    taskId: task.id, status: 'failed', conflict: true, message: '上次创建的思源文档正文与操作记录不一致，请先核对',
+    taskId: task.id, status: 'failed', conflict: true, conflictType: 'bodyMismatch',
+    message: '上次创建的思源文档正文与操作记录不一致，请先核对',
   }] });
   assert.equal(doc.markdown, '已有人工修改');
   assert.equal((await pushTask(task.id, { force: true })).statusCode, 200);
@@ -395,7 +413,9 @@ test('单条和批量 force 校验、覆盖及 409 冲突结果符合接口契�
   assert.match(doc.markdown, /推送内容/);
 
   doc.markdown = '再次人工修改';
-  assert.equal((await pushTask(task.id)).statusCode, 409);
+  const single = await pushTask(task.id);
+  assert.equal(single.statusCode, 409);
+  assert.equal(single.json().conflictType, 'bodyMismatch');
   const forced = await batchSync([task.id], 'push', true);
   assert.deepEqual(forced.json(), { results: [{ taskId: task.id, status: 'success' }] });
   assert.match(doc.markdown, /推送内容/);
@@ -403,7 +423,8 @@ test('单条和批量 force 校验、覆盖及 409 冲突结果符合接口契�
   createdDocs.push({ ...doc, id: 'unrelated-doc', markdown: '其他文档正文' });
   const occupied = await batchSync([task.id], 'push', true);
   assert.deepEqual(occupied.json(), { results: [{
-    taskId: task.id, status: 'failed', conflict: true, message: '思源中已有其他文档占用目标标题',
+    taskId: task.id, status: 'failed', conflict: true, conflictType: 'targetOwnership',
+    message: '思源中已有其他文档占用目标标题',
   }] });
   assert.equal(createdDocs[1].markdown, '其他文档正文');
   assert.equal(calls.filter((call) => call.url === '/api/block/updateBlock').length, 2);
@@ -444,4 +465,56 @@ test('并发批量推送按分组重建一次，后续批次可迁移保存的�
     assert.equal(binding?.pendingCreate, null);
     assert.equal(binding?.lastPushedInputDigest, siyuanTaskInputDigest(task));
   }
+});
+
+test('重建后的文档验真失败保留旧绑定和拉取快照，重试复用新预留文档', async () => {
+  seedSavedSettings(openGroups);
+  notebooks = [openNotebooks[1]];
+  store.createRepo({ id: 'repo-1', name: '仓库', path: dataDir });
+  const task = store.createTask({ repoId: 'repo-1', title: '迁移中的任务', requirement: '新正文' });
+  const oldBinding = store.bindSiyuanTask(task.id, {
+    baseUrl: remoteUrl, notebookId: openGroups[0].id, docId: 'old-doc',
+    lastPushedDigest: '旧远端摘要', lastPushedInputDigest: '旧输入摘要', pendingCreate: null,
+  });
+  const snapshot = store.saveSiyuanSnapshot(task.id, oldBinding, {
+    docId: 'old-doc', path: '/' + task.id + '-迁移中的任务', markdown: '上次拉取的原文',
+  });
+  assert.ok(snapshot);
+  failedCreate = '异文';
+  const failed = await pushTask(task.id);
+  assert.equal(failed.statusCode, 409, failed.body);
+  const { pendingReplacement, ...retained } = store.getSiyuanBinding(task.id)!;
+  assert.deepEqual(retained, oldBinding);
+  assert.deepEqual(store.getSiyuanSnapshot(task.id), snapshot);
+  assert.equal(pendingReplacement?.docId, createdDocs[0].id);
+  assert.equal(pendingReplacement?.notebookId, createdDocs[0].notebook);
+  assert.equal(createdDocs[0].markdown, '创建后的其他正文');
+
+  const recovered = await pushTask(task.id, { force: true });
+  assert.equal(recovered.statusCode, 200, recovered.body);
+  const binding = store.getSiyuanBinding(task.id)!;
+  assert.equal(binding.docId, pendingReplacement?.docId);
+  assert.equal(binding.notebookId, pendingReplacement?.notebookId);
+  assert.equal(binding.pendingReplacement, undefined);
+  assert.equal(store.getSiyuanSnapshot(task.id), null);
+  assert.equal(calls.filter((call) => call.url === '/api/filetree/createDocByParent').length, 1);
+});
+
+test('创建时的并发占用与已有目标归属在单推和批量响应中分别标记', async () => {
+  seedSavedSettings();
+  store.createRepo({ id: 'repo-1', name: '仓库', path: dataDir });
+  const task = store.createTask({ repoId: 'repo-1', title: '并发占位任务', requirement: '推送内容' });
+  failedCreate = '并发占用';
+  const single = await pushTask(task.id);
+  assert.equal(single.statusCode, 409);
+  assert.equal(single.json().conflict, true);
+  assert.equal(single.json().conflictType, 'concurrent');
+  const existing = await batchSync([task.id], 'push', true);
+  assert.equal(existing.json().results[0].conflictType, 'targetOwnership');
+  assert.equal(createdDocs[0].markdown, '并发文档正文');
+
+  const other = store.createTask({ repoId: 'repo-1', title: '批量并发占位', requirement: '推送内容' });
+  const concurrent = await batchSync([other.id]);
+  assert.equal(concurrent.json().results[0].conflict, true);
+  assert.equal(concurrent.json().results[0].conflictType, 'concurrent');
 });
