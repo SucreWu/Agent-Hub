@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { test } from 'node:test';
 import { buildInvocation, runCliWorker, startSupervisorCli } from '../src/adapters/index.js';
+import { startStandaloneChatCli } from '../src/adapters/standaloneChatCli.js';
 import { openCli, resolveEffectiveModelConfig, spawnCli } from '../src/adapters/cliSupport.js';
 import { readCliCommand, withCodexProbe } from '../src/adapters/cliProbe.js';
 import {
@@ -234,4 +236,40 @@ test('Codex 监工为新建和恢复会话传递本轮模型和强度，仅统�
     assert.deepEqual(result.usage, { inputTokens: 18, outputTokens: 0, cachedInputTokens: 0, model: 'model-selected' });
     await turn.dispose();
   }
+});
+
+test('Agy 无头模式为工作区外的附件目录附加去重后的 --add-dir，独立聊天也会透传', async () => {
+  const cwd = process.cwd();
+  const outsideA = path.resolve(cwd, '..', 'external-attachments-a');
+  const outsideB = path.resolve(cwd, '..', 'external-attachments-b');
+  const inside = path.join(cwd, 'nested');
+  const inv = buildInvocation({
+    ...runOptions('agy'),
+    cwd,
+    permissionOverride: 'read-only',
+    readableDirs: [outsideA, outsideA, inside, cwd, outsideB],
+  }, '');
+  const added: string[] = [];
+  for (let i = 0; i < inv.args.length; i++) {
+    if (inv.args[i] === '--add-dir') added.push(inv.args[++i]);
+  }
+  assert.deepEqual(added, [outsideA, outsideB]);
+
+  let seenArgs: string[] = [];
+  const run = startStandaloneChatCli({
+    worker: modelWorker('agy'),
+    cwd,
+    prompt: '查看附件',
+    readableDirs: [outsideA],
+    onEvent() {},
+  }, (invocation, options, onFrame) => {
+    seenArgs = invocation.args;
+    const frame = { event: 'result', result: { conversation_id: 'agy-1', status: 'SUCCESS', response: '已读' } };
+    return openCli({ command: process.execPath, args: ['-e', 'process.stdout.write(process.argv[1] + "\\n")', JSON.stringify(frame)] }, options, onFrame);
+  });
+  const result = await run.result;
+  assert.equal(result.exitCode, 0, result.error);
+  const idx = seenArgs.indexOf('--add-dir');
+  assert.ok(idx >= 0);
+  assert.equal(seenArgs[idx + 1], outsideA);
 });

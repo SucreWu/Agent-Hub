@@ -8,6 +8,7 @@ import { startCodexSupervisor } from './codexSupervisor.js';
 export interface SupervisorCliInput {
   prompt: string;
   imagePaths?: string[];
+  readableDirs?: string[];
 }
 
 export interface SupervisorCliOptions extends Omit<RunCliOptions, 'onLog' | 'permissionOverride'> {

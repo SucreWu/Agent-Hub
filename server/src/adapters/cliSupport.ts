@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { createInterface } from 'node:readline';
 import type { RunCliOptions } from './index.js';
@@ -106,6 +107,23 @@ export function withSystemPrompt(worker: WorkerProfile, prompt: string): string 
   return worker.systemPrompt ? `${worker.systemPrompt}\n\n---\n\n${prompt}` : prompt;
 }
 
+function extraAgyDirs(cwd: string, readableDirs?: string[]): string[] {
+  const base = path.resolve(cwd);
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const raw of readableDirs ?? []) {
+    if (!raw?.trim()) continue;
+    const resolved = path.resolve(raw);
+    const rel = path.relative(base, resolved);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) continue;
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dirs.push(resolved);
+  }
+  return dirs;
+}
+
 export function buildHeadlessInvocation(opts: Omit<RunCliOptions, 'onLog'>): CliInvocation {
   const { worker, permissionOverride, resumeSessionId } = opts;
   const { model, reasoningEffort } = effectiveRunConfig(opts);
@@ -153,6 +171,9 @@ export function buildHeadlessInvocation(opts: Omit<RunCliOptions, 'onLog'>): Cli
     if (reasoningEffort && agyFixedEffort(model) === undefined) args.push('--effort', reasoningEffort);
     if (resumeSessionId) {
       args.push('--conversation', resumeSessionId);
+    }
+    for (const dir of extraAgyDirs(opts.cwd, opts.readableDirs)) {
+      args.push('--add-dir', dir);
     }
     args.push(...modelExtraArgs(worker, model, reasoningEffort));
     const stdin = JSON.stringify({ event: 'user', message: { content: agyPrompt } }) + '\n';

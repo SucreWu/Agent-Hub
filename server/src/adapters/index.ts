@@ -15,6 +15,7 @@ export interface RunCliOptions {
   modelOverride?: string;
   reasoningEffortOverride?: ReasoningEffort;
   imagePaths?: string[];
+  readableDirs?: string[];
   permissionOverride?: PermissionMode;
   resumeSessionId?: string | null;
   signal?: AbortSignal;

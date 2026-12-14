@@ -254,7 +254,8 @@ async function runSubtaskChat(
   if (result?.aborted || options.signal?.aborted) return appendMessage('assistant', '子任务续聊已手动暂停');
   if (!result || result.exitCode !== 0) {
     const reason = result ? `（退出码 ${result.exitCode}）` : '';
-    const error = `工人 ${workerId} 执行失败${reason}，详情见任务日志`;
+    const detail = result?.finalMessage.trim().slice(0, 500);
+    const error = `工人 ${workerId} 执行失败${reason}${detail ? `：${detail}` : '，详情见任务日志'}`;
     appendMessage('assistant', error);
     throw new ChatRequestError(502, error);
   }
@@ -528,6 +529,7 @@ export async function chatWithSupervisor(taskId: string, input: TaskChatInput): 
           `用户补充要求：\n${message}`, attachments.prompt,
         ].filter(Boolean).join('\n\n'),
         imagePaths: attachments.imagePaths,
+        readableDirs: attachments.readableDirs,
         resumeSessionId: sessionId,
         signal: control.controller.signal,
       });
@@ -622,7 +624,8 @@ function prepareSupervisorTurn(message: TaskMessage, onText: SupervisorCliOption
   ].filter(Boolean).join('\n\n');
 
   return {
-    worker: { ...worker, permission: 'read-only', extraArgs: [] }, cwd, prompt, imagePaths: attachments.imagePaths, onText,
+    worker: { ...worker, permission: 'read-only', extraArgs: [] }, cwd, prompt,
+    imagePaths: attachments.imagePaths, readableDirs: attachments.readableDirs, onText,
     modelOverride: message.model, reasoningEffortOverride: message.reasoningEffort,
     resumeSessionId: store.getSupervisorCliSession(taskId, worker.id, subtaskId),
   };
@@ -1010,6 +1013,7 @@ async function executeSubtask(
     modelOverride: currentSubtask.model, reasoningEffortOverride: currentSubtask.reasoningEffort,
     cwd: worktreePath,
     imagePaths: attachments.imagePaths,
+    readableDirs: attachments.readableDirs,
     signal: control.controller.signal,
     onLog: (lvl, line) => log(taskId, lvl, line, currentSubtask.id, worker.id),
   } satisfies Omit<RunCliOptions, 'prompt' | 'resumeSessionId'>;
@@ -1881,14 +1885,18 @@ async function reviewCandidate(plan: TaskGitResources, repo: RepoRecord, cwd: st
       const worker = requireSubtaskWorker(item.workerId);
       log(task.id, 'info', '最终候选变化，重新只读审查提交 ' + sha, item.id, worker.id);
       const result = await runRecordedWorker(task.id, item.id, 'subtask', {
-        cwd, worker, signal, permissionOverride: 'read-only', imagePaths: attachments.imagePaths,
+        cwd, worker, signal, permissionOverride: 'read-only',
+        imagePaths: attachments.imagePaths, readableDirs: attachments.readableDirs,
         modelOverride: item.model, reasoningEffortOverride: item.reasoningEffort,
         prompt: ['最终候选审查：' + sha, task.requirement, item.prompt, item.acceptance, REVIEW_FORMAT, attachments.prompt]
           .filter(Boolean).join('\n\n'),
         onLog: (level, line) => log(task.id, level, line, item.id, worker.id),
       });
       assertTaskNotPaused(task.id, control);
-      if (result.exitCode !== 0 || result.aborted) throw new Error('最终审查工人异常退出：' + item.id);
+      if (result.exitCode !== 0 || result.aborted) {
+        const detail = result.finalMessage.trim().slice(0, 500);
+        throw new Error(`最终审查工人异常退出：${item.id}${detail ? `（${detail}）` : ''}`);
+      }
       await confirmReadOnly(cwd, sha);
       saveVerdict(task, item, sha, tree, result.finalMessage, 'candidate');
     } finally {
@@ -2170,6 +2178,7 @@ async function collectCliProposal(
     cwd,
     prompt: plannerPrompt,
     imagePaths: attachments.imagePaths,
+    readableDirs: attachments.readableDirs,
     permissionOverride: 'read-only',
     onLog: (lvl, line) => log(taskId, lvl, line, null, worker.id),
   });
@@ -2181,7 +2190,8 @@ async function publishCliProposal(
   task: TaskRecord, repo: RepoRecord, { res, snapshot }: { res: RunCliResult; snapshot: ApprovalSnapshot },
 ) {
   if (res.exitCode !== 0) {
-    throw new Error(`规划器执行失败，退出码为 ${res.exitCode}`);
+    const detail = res.finalMessage.trim().slice(0, 500);
+    throw new Error(`规划器执行失败，退出码为 ${res.exitCode}${detail ? `：${detail}` : ''}`);
   }
 
   const output = res.finalMessage;

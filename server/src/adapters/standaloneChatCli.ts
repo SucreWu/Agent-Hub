@@ -104,7 +104,7 @@ function rejected(error: string): StandaloneChatCliRun {
 }
 
 export function startStandaloneChatCli(opts: StandaloneChatCliOptions, launch = openCli): StandaloneChatCliRun {
-  const { worker, cwd, prompt, modelOverride, reasoningEffortOverride, resumeSessionId, imagePaths, onEvent } = opts;
+  const { worker, cwd, prompt, modelOverride, reasoningEffortOverride, resumeSessionId, imagePaths, readableDirs, onEvent } = opts;
   const { engine } = worker;
   if (engine !== 'codex' && engine !== 'kimi' && engine !== 'agy') return rejected('自定义 CLI 不支持独立聊天。');
   if (engine === 'kimi' && opts.kimiLocalTrustConfirmed !== true) return rejected('请先确认 Kimi 聊天目录的本机信任。');
@@ -117,7 +117,7 @@ export function startStandaloneChatCli(opts: StandaloneChatCliOptions, launch = 
   const turn = startSupervisorCli({
     // 独立聊天由服务端提供结构化设置，避免附加参数改变工作目录、权限、协议或会话。
     worker: { ...worker, extraArgs: [] },
-    cwd, prompt, modelOverride, reasoningEffortOverride, resumeSessionId, imagePaths,
+    cwd, prompt, modelOverride, reasoningEffortOverride, resumeSessionId, imagePaths, readableDirs,
     purpose: 'standalone-chat',
     onText: ({ text }) => emit({ type: 'assistantDelta', text }),
     onOutput: diagnosticObserver(emit),
