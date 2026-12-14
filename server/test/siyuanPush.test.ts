@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test, type TestContext } from 'node:test';
-import { SiyuanClient, SiyuanError } from '../src/siyuan.js';
-import type { SiyuanTaskBinding, TaskRecord } from '../src/types.js';
+import { siyuanTaskInputDigest, SiyuanClient, SiyuanError } from '../src/siyuan.js';
+import type { SiyuanPendingCreate, SiyuanTaskBinding, TaskRecord } from '../src/types.js';
 
 const docId = '20261210080000-abcdefg';
 const notebook = '测试笔记本';
@@ -31,17 +31,26 @@ function exportMarkdown(body: string, hPath: string, withLastmod = true): string
 }
 
 interface RemoteOptions {
-  write?: '回包丢失' | '未落地';
+  write?: '回包丢失' | '未落地' | '写入异文';
   pathOwner?: string;
   notebook?: string;
   path?: string;
+  missing?: boolean;
+  export?: (body: string) => string;
+  createResponseLost?: boolean;
+  locationDelay?: number;
+  titleDelay?: number;
 }
 
 async function setup(t: TestContext, initialBody: string, options: RemoteOptions = {}) {
   let body = initialBody;
+  let currentId = options.missing ? null : docId;
+  let remainingLocationDelay = 0;
+  let remainingTitleDelay = 0;
   const hPath = options.path ?? path;
   const actualNotebook = options.notebook ?? notebook;
   const updates: unknown[] = [];
+  const creates: unknown[] = [];
   const exportedIds: string[] = [];
   const unexpected: string[] = [];
   const server = createServer(async (request, response) => {
@@ -51,18 +60,33 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
     let data: unknown;
     switch (request.url) {
       case '/api/filetree/getIDsByHPath':
-        data = input.notebook === actualNotebook && input.path === hPath ? [options.pathOwner ?? docId] : [];
+        data = input.notebook === actualNotebook && input.path === hPath && remainingTitleDelay-- <= 0
+          ? [options.pathOwner ?? currentId].filter(Boolean) : [];
         break;
       case '/api/filetree/getPathByID':
-        data = input.id === docId ? { notebook: actualNotebook, path: '/' + docId + '.sy' } : null;
+        data = currentId && input.id === currentId && remainingLocationDelay-- <= 0
+          ? { notebook: actualNotebook, path: '/' + currentId + '.sy' } : null;
         break;
       case '/api/export/exportMdContent':
         exportedIds.push(input.id);
-        data = { hPath, content: exportMarkdown(body, hPath) };
+        data = { hPath, content: options.export?.(body) ?? exportMarkdown(body, hPath) };
+        break;
+      case '/api/filetree/createDocByParent':
+        creates.push(input);
+        currentId = input.id;
+        body = input.markdown;
+        remainingLocationDelay = options.locationDelay ?? 0;
+        remainingTitleDelay = options.titleDelay ?? 0;
+        if (options.createResponseLost) {
+          response.destroy();
+          return;
+        }
+        data = { id: currentId };
         break;
       case '/api/block/updateBlock':
         updates.push(input);
         if (options.write !== '未落地') body = input.data;
+        if (options.write === '写入异文') body += '\n\n其他正文';
         if (options.write === '回包丢失') {
           response.destroy();
           return;
@@ -81,7 +105,7 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
   await once(server, 'listening');
   t.after(async () => {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-    assert.deepEqual(unexpected, [], '重试时只能查询目标和正文，或更新已预留的文档');
+    assert.deepEqual(unexpected, [], '只调用预期的思源接口');
   });
   const address = server.address();
   assert.ok(address && typeof address === 'object');
@@ -91,8 +115,9 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
   const binding: SiyuanTaskBinding = {
     baseUrl, notebookId: notebook, docId: null, lastPushedDigest: null, pendingCreate: pending,
   };
-  const push = (input = task) => client.pushTaskDoc(input, binding, () => assert.fail('重试不得重新预留文档'));
-  return { push, updates, exportedIds };
+  const push = (input = task, options?: { force: boolean }) =>
+    client.pushTaskDoc(input, binding, () => assert.fail('重试不得重新预留文档'), options);
+  return { push, updates, creates, exportedIds, binding, client };
 }
 
 const expectedResult = { docId, path, lastPushedDigest: digest(exportMarkdown(latest, path, false)) };
@@ -225,4 +250,174 @@ test('思源 Lute 导出插入零宽空格、HTML 实体与排版空行时仍可
   const result = await client.pushTaskDoc(richTask, binding, () => {});
   assert.equal(result.path, path);
   assert.ok(result.lastPushedDigest);
+});
+
+const richRequirement = [
+  '### 正文标题',
+  '',
+  '保留 _强调_、__加粗__、snake_case、alpha beta 与 \\.，换行<br>再看 https://example.com/doc。',
+  '引号 \'内容\' 与 "说明"，普通空格。',
+  '',
+  '***',
+  '',
+  '* 普通项目',
+  '* [X] 已办',
+  '+ [ ] 待办',
+  '',
+  '1) 第一项',
+  '1) 第二项',
+  '',
+  '| 环节 | 说明 |',
+  '| :----- | ------: |',
+  '| 推送 | A \\| B |',
+  '',
+  '````ts',
+  'const snake_case = "```";',
+  '  A &amp; B',
+  '````',
+  '',
+  '最后保留 `` a`b ``。',
+].join('\n');
+
+function luteExport(markdown: string): string {
+  const body = markdown
+    .replace('### 正文标题', '### 正文标题 ###\n{: id="heading_id" updated="20261210080000"}')
+    .replace('_强调_、__加粗__', '*强调*、**加粗**')
+    .replace('<br>', '<br />')
+    .replace('https://example.com/doc。', '[https://example.com/doc](https://example.com/doc)。')
+    .replace(`'内容' 与 "说明"，普通空格。`, '&#x27;内容&#39;&nbsp;与 &#34;说明&quot;，普通空格。')
+    .replace('\\.，', '.，')
+    .replace('\n***\n', '\n---\n')
+    .replace('* 普通项目', '- 普通项目')
+    .replace('* [X] 已办', '- [x] 已办')
+    .replace('+ [ ] 待办', '- [ ] 待办')
+    .replace('1) 第一项\n1) 第二项', '1. 第一项\n2. 第二项')
+    .replace('| 环节 | 说明 |\n| :----- | ------: |\n| 推送 | A \\| B |', '环节|说明\n---|---\n推送|A \\| B')
+    .replaceAll('````', '~~~')
+    .replace('`` a`b ``', '``` a`b ```');
+  return '\uFEFF\n\n---\ndate: 2026-12-10\ntitle: T-015-任务推送\nlastmod: 2026-12-10T09:00:00Z\n---\n' +
+    '# T-015-任务推送 #\n' + body + '\n\n';
+}
+
+const richTask = { ...task, requirement: richRequirement };
+
+test('多种 Lute 导出重排与短暂索引延迟可同时通过新建及待确认正文核对', async (t) => {
+  const remote = await setup(t, '', {
+    missing: true, locationDelay: 1, titleDelay: 1,
+    export: (body) => luteExport(body).replaceAll('\n', '\r'),
+  });
+  const binding = { ...remote.binding, pendingCreate: null };
+  let pending: SiyuanPendingCreate | undefined;
+  const pushed = await remote.client.pushTaskDoc(richTask, binding, (value) => { pending = value; });
+  assert.equal(remote.creates.length, 1);
+  assert.equal(remote.exportedIds.length, 2);
+  assert.equal(pending?.docId, pushed.docId);
+  assert.equal(pending?.markdownDigest, siyuanTaskInputDigest(richTask));
+  assert.match(pending?.canonicalDigest ?? '', /^[0-9a-f]{64}$/);
+
+  const legacyPending = { ...pending!, canonicalDigest: undefined };
+  const recovered = await remote.client.pushTaskDoc(richTask, { ...binding, pendingCreate: legacyPending },
+    () => assert.fail('已有正文直接恢复绑定'));
+  assert.deepEqual(recovered, pushed);
+  assert.deepEqual(remote.updates, []);
+});
+
+test('待确认记录以规范化摘要辨认旧正文，然后向同一个文档推送新内容', async (t) => {
+  let manualEdit = true;
+  const remote = await setup(t, '', {
+    missing: true, locationDelay: 1, createResponseLost: true,
+    export: (body) => luteExport(manualEdit ? body.replace('alpha beta', 'alphabeta') : body)
+      .replace('[https://example.com/doc](https://example.com/doc)', '<https://example.com/doc>'),
+  });
+  const binding = { ...remote.binding, pendingCreate: null };
+  let pending: SiyuanPendingCreate | undefined;
+  await assert.rejects(remote.client.pushTaskDoc(richTask, binding, (value) => { pending = value; }));
+  assert.ok(pending);
+  const newTask = { ...richTask, requirement: richRequirement.replace('alpha beta', 'alpha gamma') };
+  const reserve = () => assert.fail('已有待确认文档');
+  await assert.rejects(remote.client.pushTaskDoc(newTask, { ...binding, pendingCreate: pending }, reserve), isConflict);
+  assert.deepEqual(remote.updates, []);
+
+  manualEdit = false;
+  const recovered = await remote.client.pushTaskDoc(newTask, { ...binding, pendingCreate: pending },
+    reserve);
+  assert.equal(recovered.docId, pending.docId);
+  assert.equal(remote.creates.length, 1);
+  assert.equal(remote.updates.length, 1);
+  assert.match((remote.updates[0] as { data: string }).data, /alpha gamma/);
+});
+
+test('规范化仍区分正文空格、代码、任务状态、链接地址及人工新增标题', async (t) => {
+  for (const [name, edit] of [
+    ['单词间空格', (body: string) => body.replace('alpha beta', 'alphabeta')],
+    ['代码内容', (body: string) => body.replace('  A &amp; B', ' A &amp; B')],
+    ['标识符', (body: string) => body.replace('snake_case', 'snakecase')],
+    ['任务完成状态', (body: string) => body.replace('[x] 已办', '[ ] 已办')],
+    ['链接目标大小写', (body: string) => body.replace('](https://example.com/doc)', '](https://example.com/DOC)')],
+    ['人工标题', (body: string) => body.replace('# T-015 任务推送', '# 人工标题\n\n# T-015 任务推送')],
+  ] as const) {
+    await t.test(name, async (child) => {
+      const original = latest.replace(task.requirement, richRequirement);
+      const remote = await setup(child, original, { export: (body) => edit(luteExport(body)) });
+      await assert.rejects(remote.push(richTask), isConflict);
+      assert.equal(remote.updates.length, 0);
+    });
+  }
+});
+
+test('导出缺少标题包装时保留人工新增的第一个标题', async (t) => {
+  const remote = await setup(t, latest, { export: (body) => '# 人工新增标题\n\n' + body });
+  await assert.rejects(remote.push(), isConflict);
+  assert.deepEqual(remote.updates, []);
+});
+
+test('显式强制推送可覆盖旧待确认正文，仍拒绝无关同名文档', async (t) => {
+  const remote = await setup(t, previous + '\n\n人工修改');
+  await assert.rejects(remote.push(task, { force: false }), isConflict);
+  assert.deepEqual(await remote.push(task, { force: true }), expectedResult);
+  assert.deepEqual(remote.updates, [expectedUpdate]);
+
+  const occupied = await setup(t, previous, { pathOwner: '其他文档' });
+  await assert.rejects(occupied.push(task, { force: true }), isConflict);
+  await assert.rejects(occupied.client.pushTaskDoc(task, { ...occupied.binding, pendingCreate: null },
+    () => assert.fail('同名文档占位时不得预留'), { force: true }), isConflict);
+  assert.deepEqual(occupied.updates, []);
+});
+
+test('远端文档消失后仅在显式强制且标题空闲时可用新正文重建', async (t) => {
+  const remote = await setup(t, '', { missing: true });
+  await assert.rejects(remote.push(), isConflict);
+  let saved: SiyuanPendingCreate | undefined;
+  const result = await remote.client.pushTaskDoc(task, remote.binding, (pending) => { saved = pending; }, { force: true });
+  assert.deepEqual(result, expectedResult);
+  assert.equal(remote.creates.length, 1);
+  assert.equal(saved?.docId, docId);
+  assert.equal(saved?.markdownDigest, siyuanTaskInputDigest(task));
+  assert.ok(saved?.canonicalDigest);
+
+  const occupied = await setup(t, '', { missing: true, pathOwner: '其他文档' });
+  await assert.rejects(occupied.push(task, { force: true }), isConflict);
+  assert.deepEqual(occupied.creates, []);
+});
+
+test('已绑定文档遇到人工修改时需显式强制，标题有其他归属时仍拦截', async (t) => {
+  const remote = await setup(t, latest + '\n\n人工修改');
+  const binding = {
+    ...remote.binding, pendingCreate: null, docId, lastPushedDigest: expectedResult.lastPushedDigest,
+    lastPushedInputDigest: siyuanTaskInputDigest(task),
+  };
+  const reserve = () => assert.fail('已绑定文档不得预留');
+  await assert.rejects(remote.client.pushTaskDoc(task, binding, reserve), isConflict);
+  assert.deepEqual(await remote.client.pushTaskDoc(task, binding, reserve, { force: true }), expectedResult);
+  assert.deepEqual(remote.updates, [expectedUpdate]);
+
+  const occupied = await setup(t, latest, { pathOwner: '其他文档' });
+  await assert.rejects(occupied.client.pushTaskDoc(task, binding, reserve, { force: true }), isConflict);
+  assert.deepEqual(occupied.updates, []);
+});
+
+test('写入成功但回读到另一份正文仍视为冲突', async (t) => {
+  const remote = await setup(t, previous, { write: '写入异文' });
+  await assert.rejects(remote.push(), isConflict);
+  assert.deepEqual(remote.updates, [expectedUpdate]);
 });

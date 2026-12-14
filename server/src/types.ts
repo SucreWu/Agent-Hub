@@ -434,8 +434,12 @@ export interface SiyuanTaskGroup {
 
 /** 需要核对远端结果的文档创建记录。 */
 export interface SiyuanPendingCreate {
+  /** 创建前预留的远端文档 ID，旧记录可能缺少。 */
+  docId?: string;
   path: string;
   markdownDigest: string;
+  /** 创建时正文的规范化摘要，用于核对经过思源重排的旧版本。 */
+  canonicalDigest?: string;
   createdAt: string;
 }
 
@@ -446,6 +450,8 @@ export interface SiyuanTaskBinding extends SiyuanTaskGroup {
   pendingCreate: SiyuanPendingCreate | null;
   /** 上一次成功推送后远端正文的摘要，尚未取得时为空。 */
   lastPushedDigest: string | null;
+  /** 上一次成功推送的本地正文摘要，旧绑定可能没有记录。 */
+  lastPushedInputDigest?: string | null;
 }
 
 /** 最近一次成功拉取的文档内容。 */
