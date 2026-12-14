@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { FastifyInstance } from 'fastify';
 import { DB_PATH, store } from '../db.js';
-import { isObject, requireOpenNotebook, siyuanBaseUrl, SiyuanClient, SiyuanError } from '../siyuan.js';
+import { isObject, requireOpenNotebook, siyuanBaseUrl, siyuanTaskInputDigest, SiyuanClient, SiyuanError } from '../siyuan.js';
 import type { Settings, SiyuanTaskBinding, SiyuanTaskGroup } from '../types.js';
 import { assertLocalSameOrigin, emitTaskUpdated } from './shared.js';
 
@@ -33,9 +33,10 @@ function publicSettings(): Settings {
 
 type GroupEntry = { id: string; name: string };
 type SyncDirection = 'push' | 'pull';
-type SyncResult = { taskId: string; status: 'success' | 'skipped' | 'failed'; message?: string };
+type SyncResult = { taskId: string; status: 'success' | 'skipped' | 'failed'; message?: string; conflict?: true };
 
 const siyuanTaskOperations = new Set<string>();
+const notebookOperations = new Map<string, ReturnType<SiyuanClient['ensureNotebookForGroup']>>();
 const batchWaiters: Array<() => void> = [];
 let activeBatchItems = 0;
 let updatingSiyuanSettings = false;
@@ -90,6 +91,59 @@ export function readNotebookId(value: unknown): string | null {
 
 function emptySiyuanBinding(group: SiyuanTaskGroup): SiyuanTaskBinding {
   return { ...group, docId: null, pendingCreate: null, lastPushedDigest: null };
+}
+
+function replacementKey(baseUrl: string, groupId: string): string {
+  return SIYUAN_INTERNAL_PREFIX + 'notebookReplacement:' + JSON.stringify([baseUrl, groupId]);
+}
+
+function resolvePushGroup(settings: Settings, binding: SiyuanTaskBinding, groups: GroupEntry[]): GroupEntry {
+  let id: string | undefined = binding.notebookId;
+  const seen = new Set<string>();
+  while (id && !seen.has(id)) {
+    const group = groups.find((entry) => entry.id === id);
+    if (group) return group;
+    seen.add(id);
+    id = settings[replacementKey(binding.baseUrl, id)];
+  }
+  throw new SiyuanError('该思源笔记本未加入当前服务的已保存分组', 400);
+}
+
+async function ensurePushNotebook(client: SiyuanClient, group: GroupEntry) {
+  const key = replacementKey(client.baseUrl, group.id);
+  const active = notebookOperations.get(key);
+  if (active) return active;
+
+  const operation = (async () => {
+    const result = await client.ensureNotebookForGroup(group);
+    const { notebook, recreated } = result;
+    if (recreated && notebook.id !== group.id) {
+      // 并发重建其他分组时，基于最新设置更新，避免覆盖其他分组的替换结果。
+      const { groups } = readSiyuanGroups(store.getAllSettings());
+      const updated = groups.some((entry) => entry.id === notebook.id)
+        ? groups.filter((entry) => entry.id !== group.id)
+        : groups.map((entry) => entry.id === group.id ? { id: notebook.id, name: notebook.name } : entry);
+      store.setSettings({
+        siyuanGroups: JSON.stringify(updated),
+        [SIYUAN_GROUPS_URL]: client.baseUrl,
+        [key]: notebook.id,
+      });
+    }
+    return result;
+  })();
+  notebookOperations.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    notebookOperations.delete(key);
+  }
+}
+
+function readForce(value: unknown): boolean {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new SiyuanError('force 必须是布尔值', 400);
+  }
+  return value === true;
 }
 
 async function saveSettings(changes: Settings): Promise<Settings> {
@@ -194,7 +248,7 @@ async function changeTaskGroup(id: string, notebookId: string | null) {
   });
 }
 
-async function syncTaskDoc(id: string, direction: SyncDirection) {
+async function syncTaskDoc(id: string, direction: SyncDirection, force = false) {
   return withSiyuanTask(id, async () => {
     const task = store.getTask(id);
     if (!task) throw new SiyuanError('任务不存在', 404);
@@ -209,32 +263,28 @@ async function syncTaskDoc(id: string, direction: SyncDirection) {
         throw new SiyuanError('请先将任务加入思源笔记本分组', 400);
       }
     }
-    if (siyuanBaseUrl(settings.siyuanUrl) !== binding.baseUrl) {
+    if (configuredBaseUrl !== binding.baseUrl) {
       throw new SiyuanError('任务关联的思源地址与当前设置不一致', 409);
     }
-    configuredGroup(settings, binding.notebookId);
-    const savedGroup = savedGroups.find((g) => g.id === binding.notebookId) ?? { id: binding.notebookId, name: binding.notebookId };
-    const client = new SiyuanClient(settings);
     if (direction === 'push') {
-      const { notebook, recreated } = await client.ensureNotebookForGroup(savedGroup);
-      let activeBinding = binding;
-      if (recreated && notebook.id !== binding.notebookId) {
-        // 思源侧原笔记本已删除并自动新建：同步更新本地分组 ID 与任务绑定。
-        const updatedGroups = savedGroups.map((g) => (g.id === binding.notebookId ? { id: notebook.id, name: notebook.name } : g));
-        store.setSettings({
-          siyuanGroups: JSON.stringify(updatedGroups),
-          [SIYUAN_GROUPS_URL]: client.baseUrl,
-        });
-        activeBinding = { baseUrl: client.baseUrl, notebookId: notebook.id, docId: null, pendingCreate: null, lastPushedDigest: null };
-        store.bindSiyuanTask(id, activeBinding);
-      }
+      const savedGroup = resolvePushGroup(settings, binding, savedGroups);
+      const client = new SiyuanClient(settings);
+      const { notebook, recreated } = await ensurePushNotebook(client, savedGroup);
+      const activeBinding = notebook.id === binding.notebookId ? binding : store.moveSiyuanTask(
+        id, emptySiyuanBinding({ baseUrl: client.baseUrl, notebookId: notebook.id }),
+      );
       const { docId, path, lastPushedDigest } = await client.pushTaskDoc(task, activeBinding, (pendingCreate) =>
-        store.bindSiyuanTask(id, { ...activeBinding, pendingCreate }));
-      store.bindSiyuanTask(id, { ...activeBinding, docId, lastPushedDigest, pendingCreate: null });
+        store.bindSiyuanTask(id, { ...activeBinding, pendingCreate }), { force });
+      store.bindSiyuanTask(id, {
+        ...activeBinding, docId, lastPushedDigest, pendingCreate: null,
+        lastPushedInputDigest: siyuanTaskInputDigest(task),
+      });
       emitTaskUpdated(id);
       return { ok: true, docId, path, notebookId: notebook.id, recreated };
     }
 
+    configuredGroup(settings, binding.notebookId);
+    const client = new SiyuanClient(settings);
     requireOpenNotebook(await client.listNotebooks(), binding.notebookId);
 
     if (!binding.docId) throw new SiyuanError('该任务尚未关联思源文档', 404);
@@ -269,6 +319,8 @@ async function batchSync(body: unknown) {
     throw new SiyuanError('批量同步需要仓库 ID、push 或 pull 方向及最多 20 个任务 ID', 400);
   }
   const { repoId, direction } = body;
+  const force = readForce(body.force);
+  if (force && direction === 'pull') throw new SiyuanError('批量拉取不支持强制推送', 400);
   if (!store.getRepo(repoId)) throw new SiyuanError('仓库不存在', 404);
   const ids = [...new Set<string>(body.taskIds.map((id: string) => id.trim()))];
   const results = await Promise.all(ids.map((taskId) => withBatchSlot(async (): Promise<SyncResult> => {
@@ -287,11 +339,13 @@ async function batchSync(body: unknown) {
       }
     }
     try {
-      await syncTaskDoc(taskId, direction);
+      await syncTaskDoc(taskId, direction, force);
       return { taskId, status: 'success' };
     } catch (error) {
       const message = error instanceof SiyuanError ? error.message : '思源同步无法保存，请稍后重试';
-      return { taskId, status: 'failed', message };
+      return error instanceof SiyuanError && error.statusCode === 409
+        ? { taskId, status: 'failed', message, conflict: true }
+        : { taskId, status: 'failed', message };
     }
   })));
   return { results };
@@ -351,7 +405,10 @@ export function registerSiyuanRoutes(settingsApi: FastifyInstance): void {
   });
 
   settingsApi.post<{ Params: { id: string } }>('/api/tasks/:id/siyuan/push', async (req) => {
-    return syncTaskDoc(req.params.id, 'push');
+    if (req.body !== undefined && !isObject(req.body)) {
+      throw new SiyuanError('推送请求必须是键值对象', 400);
+    }
+    return syncTaskDoc(req.params.id, 'push', readForce(req.body?.force));
   });
 
   settingsApi.post<{ Params: { id: string } }>('/api/tasks/:id/siyuan/pull', async (req) => {

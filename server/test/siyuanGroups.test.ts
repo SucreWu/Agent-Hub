@@ -4,13 +4,26 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, beforeEach, test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { siyuanTaskInputDigest } from '../src/siyuan.js';
 import type { SiyuanNotebook } from '../src/types.js';
 
 const dataDir = mkdtempSync(path.join(os.tmpdir(), 'hub-siyuan-groups-'));
 const originalDataDir = process.env.AGENT_HUB_DATA_DIR;
 process.env.AGENT_HUB_DATA_DIR = dataDir;
+const legacyDb = new DatabaseSync(path.join(dataDir, 'agent-hub.db'));
+legacyDb.exec(`
+  CREATE TABLE task_siyuan (
+    task_id TEXT NOT NULL PRIMARY KEY, base_url TEXT NOT NULL, notebook_id TEXT NOT NULL,
+    doc_id TEXT, pending_create TEXT, last_pushed_digest TEXT,
+    pulled_path TEXT, pulled_markdown TEXT, pulled_at TEXT,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+  )
+`);
+legacyDb.close();
 const { db, store } = await import('../src/db.js');
 const { registerApplication } = await import('../src/application.js');
 
@@ -31,6 +44,9 @@ const calls: FakeCall[] = [];
 let notebooks: SiyuanNotebook[] = [...openNotebooks, closedNotebook];
 let failWith: 'http' | 'code' | 'drop' | null = null;
 const createdDocs: Array<{ notebook: string; id: string; title: string; markdown: string }> = [];
+let unavailableLocations = 0;
+let unavailableTitles = 0;
+let delayNewDocIndex = false;
 
 async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -60,25 +76,46 @@ const remote = createServer(async (request, response) => {
     case '/api/notebook/lsNotebooks':
       data = { notebooks };
       break;
+    case '/api/notebook/createNotebook': {
+      // 同一分组的并发调用都会赶在首个创建请求完成前读到旧列表。
+      const id = 'nb-recreated-' + calls.filter((call) => call.url === url).length;
+      await delay(30);
+      const notebook = { id, name: String(body.name), closed: false };
+      notebooks = [...notebooks, notebook];
+      data = notebook;
+      break;
+    }
     case '/api/filetree/getIDsByHPath': {
-      const doc = createdDocs.find((item) => item.notebook === body.notebook && `/${item.title}` === body.path);
-      data = doc ? [doc.id] : [];
+      const docs = createdDocs.filter((item) => item.notebook === body.notebook && `/${item.title}` === body.path);
+      data = unavailableTitles > 0 ? [] : docs.map((doc) => doc.id);
+      if (unavailableTitles > 0) unavailableTitles--;
       break;
     }
     case '/api/filetree/createDocByParent': {
       const title = (body.title as { text: string }).text;
       createdDocs.push({ notebook: String(body.notebook), id: String(body.id), title, markdown: String(body.markdown) });
+      if (delayNewDocIndex) {
+        unavailableLocations = 1;
+        unavailableTitles = 1;
+      }
       data = { id: body.id };
       break;
     }
     case '/api/filetree/getPathByID': {
       const doc = createdDocs.find((item) => item.id === body.id);
-      data = doc ? { notebook: doc.notebook, path: `/${doc.id}.sy` } : null;
+      data = doc && unavailableLocations === 0 ? { notebook: doc.notebook, path: `/${doc.id}.sy` } : null;
+      if (unavailableLocations > 0) unavailableLocations--;
       break;
     }
     case '/api/export/exportMdContent': {
       const doc = createdDocs.find((item) => item.id === body.id)!;
       data = { hPath: `/${doc.title}`, content: doc.markdown };
+      break;
+    }
+    case '/api/block/updateBlock': {
+      const doc = createdDocs.find((item) => item.id === body.id)!;
+      doc.markdown = String(body.data);
+      data = null;
       break;
     }
     default:
@@ -109,6 +146,9 @@ beforeEach(() => {
   createdDocs.length = 0;
   notebooks = [...openNotebooks, closedNotebook];
   failWith = null;
+  unavailableLocations = 0;
+  unavailableTitles = 0;
+  delayNewDocIndex = false;
   db.prepare('DELETE FROM settings').run();
   db.prepare('DELETE FROM tasks').run();
   db.prepare('DELETE FROM repos').run();
@@ -290,4 +330,118 @@ test('批量推送未分组任务仍使用已保存的首个分组', async () =>
   assert.equal(createdDocs.length, 1);
   assert.equal(createdDocs[0].notebook, openGroups[1].id);
   assert.equal(store.getSiyuanBinding(task.id)?.notebookId, openGroups[1].id);
+});
+
+function pushTask(id: string, payload?: { force: unknown }) {
+  return app.inject({ method: 'POST', url: `/api/tasks/${id}/siyuan/push`, headers: sameOrigin(), payload });
+}
+
+function batchSync(taskIds: string[], direction: 'push' | 'pull' = 'push', force?: unknown) {
+  return app.inject({
+    method: 'POST', url: '/api/siyuan/batchSync', headers: sameOrigin(),
+    payload: { repoId: 'repo-1', direction, taskIds, force },
+  });
+}
+
+test('旧表增量迁移后可保存推送摘要，写后索引可见即清除待确认记录，重复请求不写远端', async () => {
+  seedSavedSettings();
+  store.createRepo({ id: 'repo-1', name: '仓库', path: dataDir });
+  const task = store.createTask({ repoId: 'repo-1', title: '幂等推送', requirement: '推送内容' },
+    { baseUrl: remoteUrl, notebookId: openGroups[0].id });
+  assert.equal(store.getSiyuanBinding(task.id)?.lastPushedInputDigest, null);
+  delayNewDocIndex = true;
+
+  const first = await pushTask(task.id);
+  assert.equal(first.statusCode, 200, first.body);
+  const binding = store.getSiyuanBinding(task.id);
+  assert.equal(binding?.pendingCreate, null);
+  assert.equal(binding?.lastPushedInputDigest, siyuanTaskInputDigest(task));
+  assert.equal(binding?.docId, first.json().docId);
+  const duplicate = await pushTask(task.id, { force: false });
+  assert.equal(duplicate.statusCode, 200, duplicate.body);
+  assert.equal(duplicate.json().docId, binding?.docId);
+  assert.equal(createdDocs.length, 1);
+  assert.equal(calls.filter((call) => call.url === '/api/block/updateBlock').length, 0);
+});
+
+test('单条和批量 force 校验、覆盖及 409 冲突结果符合接口契约', async () => {
+  seedSavedSettings();
+  store.createRepo({ id: 'repo-1', name: '仓库', path: dataDir });
+  const task = store.createTask({ repoId: 'repo-1', title: '强制恢复', requirement: '推送内容' });
+
+  for (const value of ['true', 1, null, []]) {
+    assert.equal((await pushTask(task.id, { force: value })).statusCode, 400);
+    assert.equal((await batchSync([task.id], 'push', value)).statusCode, 400);
+  }
+  assert.equal((await batchSync([task.id], 'pull', true)).statusCode, 400);
+  assert.equal(calls.length, 0);
+
+  const notebook = openGroups[1].id;
+  const doc = { notebook, id: 'reserved-doc', title: task.id + '-强制恢复', markdown: '已有人工修改' };
+  createdDocs.push(doc);
+  store.bindSiyuanTask(task.id, {
+    baseUrl: remoteUrl, notebookId: notebook, docId: null, lastPushedDigest: null,
+    pendingCreate: { docId: doc.id, path: '/' + doc.title, markdownDigest: '旧摘要', createdAt: task.createdAt },
+  });
+
+  const conflict = await batchSync([task.id]);
+  assert.equal(conflict.statusCode, 200, conflict.body);
+  assert.deepEqual(conflict.json(), { results: [{
+    taskId: task.id, status: 'failed', conflict: true, message: '上次创建的思源文档正文与操作记录不一致，请先核对',
+  }] });
+  assert.equal(doc.markdown, '已有人工修改');
+  assert.equal((await pushTask(task.id, { force: true })).statusCode, 200);
+  assert.equal(store.getSiyuanBinding(task.id)?.pendingCreate, null);
+  assert.match(doc.markdown, /推送内容/);
+
+  doc.markdown = '再次人工修改';
+  assert.equal((await pushTask(task.id)).statusCode, 409);
+  const forced = await batchSync([task.id], 'push', true);
+  assert.deepEqual(forced.json(), { results: [{ taskId: task.id, status: 'success' }] });
+  assert.match(doc.markdown, /推送内容/);
+
+  createdDocs.push({ ...doc, id: 'unrelated-doc', markdown: '其他文档正文' });
+  const occupied = await batchSync([task.id], 'push', true);
+  assert.deepEqual(occupied.json(), { results: [{
+    taskId: task.id, status: 'failed', conflict: true, message: '思源中已有其他文档占用目标标题',
+  }] });
+  assert.equal(createdDocs[1].markdown, '其他文档正文');
+  assert.equal(calls.filter((call) => call.url === '/api/block/updateBlock').length, 2);
+});
+
+test('并发批量推送按分组重建一次，后续批次可迁移保存的旧绑定', async () => {
+  seedSavedSettings(openGroups);
+  notebooks = [closedNotebook];
+  store.createRepo({ id: 'repo-1', name: '仓库', path: dataDir });
+  const tasks = Array.from({ length: 7 }, (_, index) => {
+    const group = openGroups[index === 2 || index === 4 ? 1 : 0];
+    const task = store.createTask({ repoId: 'repo-1', title: '已绑定任务 ' + index, requirement: '推送内容' });
+    store.bindSiyuanTask(task.id, {
+      baseUrl: remoteUrl, notebookId: group.id, docId: 'old-' + task.id,
+      pendingCreate: null, lastPushedDigest: '旧远端摘要', lastPushedInputDigest: '旧输入摘要',
+    });
+    return { task, group };
+  });
+  const firstBatch = tasks.slice(0, -1);
+  const result = await batchSync(firstBatch.map(({ task }) => task.id));
+  assert.equal(result.statusCode, 200, result.body);
+  assert.deepEqual(result.json(), { results: firstBatch.map(({ task }) => ({ taskId: task.id, status: 'success' })) });
+  const saved = JSON.parse(store.getAllSettings().siyuanGroups) as Array<{ id: string; name: string }>;
+  assert.deepEqual(saved.map((group) => group.name), openGroups.map((group) => group.name));
+  assert.ok(saved.every((group) => group.id.startsWith('nb-recreated-')));
+
+  const lateTask = tasks.at(-1)!.task;
+  assert.equal(store.getSiyuanBinding(lateTask.id)?.notebookId, openGroups[0].id);
+  assert.equal((await pushTask(lateTask.id)).statusCode, 200);
+  assert.equal(calls.filter((call) => call.url === '/api/notebook/createNotebook').length, 2);
+  assert.equal(createdDocs.length, tasks.length);
+  for (const { task, group } of tasks) {
+    const binding = store.getSiyuanBinding(task.id);
+    const doc = createdDocs.find((item) => item.id === binding?.docId);
+    assert.ok(doc);
+    assert.equal(binding?.notebookId, saved.find((entry) => entry.name === group.name)?.id);
+    assert.equal(doc.notebook, binding?.notebookId);
+    assert.equal(binding?.pendingCreate, null);
+    assert.equal(binding?.lastPushedInputDigest, siyuanTaskInputDigest(task));
+  }
 });
