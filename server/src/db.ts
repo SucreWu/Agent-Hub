@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { inputSnapshot, kindOf, overlappingScopes } from './inputPolicy.js';
+import type { ApprovalSnapshot } from './types.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HUB_ROOT, resolveRuntimeDir } from './runtimePaths.js';
@@ -281,6 +283,7 @@ export function migrateProposalStore(database = db): void {
       conflict_info: 'TEXT',
       approved_proposal_version: 'INTEGER',
       execution_run_id: 'TEXT',
+      approval_snapshot: 'TEXT',
     });
     const subtaskColumns = addMissingColumns(database, 'subtasks', {
       reassigned_from: 'TEXT',
@@ -289,12 +292,25 @@ export function migrateProposalStore(database = db): void {
       execution_id: 'TEXT',
       base_sha: gitObjectColumn('base_sha'),
       reviewed_sha: gitObjectColumn('reviewed_sha'),
+      delivery_kind: 'TEXT',
+      required_paths: 'TEXT',
+      acceptance: 'TEXT',
+      verdict: 'TEXT',
+      checked_tree: gitObjectColumn('checked_tree'),
+      review_summary: 'TEXT',
     });
     database.exec(`
       CREATE TABLE IF NOT EXISTS task_id_sequence (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         high_water INTEGER NOT NULL CHECK (typeof(high_water) = 'integer' AND high_water >= 0)
       );
+      CREATE TABLE IF NOT EXISTS delivery_evidence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL, subtask_id TEXT, execution_id TEXT, stage TEXT NOT NULL,
+        evidence TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_run ON delivery_evidence(task_id, run_id, id);
       CREATE TABLE IF NOT EXISTS subtask_scope_rejections (
         subtask_id TEXT NOT NULL REFERENCES subtasks(id) ON DELETE CASCADE,
         execution_id TEXT NOT NULL,
@@ -562,6 +578,7 @@ function mapTask(row: Record<string, unknown>): TaskRecord {
     status: row.status as TaskStatus,
     proposalMarkdown: String(row.proposal_markdown ?? ''),
     proposalVersion: Number(row.proposal_version ?? 0),
+    approvalSnapshot: row.approval_snapshot ? JSON.parse(String(row.approval_snapshot)) : null,
     approvedProposalVersion: row.approved_proposal_version == null ? null : Number(row.approved_proposal_version),
     executionRunId: row.execution_run_id == null ? null : String(row.execution_run_id),
     approvalComment: String(row.approval_comment ?? ''),
@@ -638,7 +655,14 @@ function writeSiyuanBinding(
 }
 
 function mapSubtask(row: Record<string, unknown>): SubtaskRecord {
+  const ownedPaths: string[] = JSON.parse(String(row.owned_paths ?? '[]'));
   return {
+    kind: (row.delivery_kind as SubtaskRecord['kind']) ?? (ownedPaths.length ? 'implement' : 'review'),
+    requiredPaths: JSON.parse(String(row.required_paths ?? '[]')),
+    acceptance: String(row.acceptance ?? ''),
+    verdict: (row.verdict ?? null) as SubtaskRecord['verdict'],
+    checkedTree: row.checked_tree == null ? null : String(row.checked_tree),
+    reviewSummary: String(row.review_summary ?? ''),
     id: String(row.id),
     taskId: String(row.task_id),
     proposalVersion: row.proposal_version == null ? null : Number(row.proposal_version),
@@ -651,7 +675,7 @@ function mapSubtask(row: Record<string, unknown>): SubtaskRecord {
     workerId: String(row.worker_id),
     model: String(row.model ?? ''),
     reasoningEffort: isReasoningEffort(row.reasoning_effort) ? row.reasoning_effort : '',
-    ownedPaths: JSON.parse(String(row.owned_paths ?? '[]')),
+    ownedPaths,
     worktreePath: row.worktree_path ? String(row.worktree_path) : null,
     branchName: row.branch_name ? String(row.branch_name) : null,
     sessionId: row.session_id ? String(row.session_id) : null,
@@ -726,6 +750,13 @@ function requirePendingTask(taskId: string, expectedVersion: number): TaskRecord
   const task = requireTask(taskId);
   checkExpectation(task, { expectedVersion, expectedStatus: 'PENDING_APPROVAL' });
   return task;
+}
+
+export function assertAttachmentEditable(id: string): void {
+  const task = requireTask(id);
+  if (task.approvedProposalVersion !== null || task.status === 'PENDING_APPROVAL' || task.status === 'PLANNING') {
+    throw new ProposalStoreError('本版需求附件已锁定，请先重置方案再变更资料', 409);
+  }
 }
 
 function requireEditableTask(task: TaskRecord, allowPlanning: boolean): void {
@@ -821,6 +852,25 @@ function validateSubtasks(subtasks: readonly ProposalSubtaskInput[]): void {
         (!Array.isArray(item.ownedPaths) || Array.from(item.ownedPaths).some((p) => !isRepoRelative(p)))) {
       throw new ProposalStoreError(`${prefix}的文件范围必须是仓库内的相对路径清单`, 400);
     }
+    const kind = kindOf(item);
+    if (!['implement', 'review', 'verify'].includes(kind) ||
+        (kind === 'implement') !== Boolean(item.ownedPaths?.length)) {
+      throw new ProposalStoreError(prefix + '的开发任务需要明确写入范围，审查和验证任务必须只读', 400);
+    }
+    if (item.acceptance !== undefined && !hasText(item.acceptance)) {
+      throw new ProposalStoreError(prefix + '的验收条件不能为空', 400);
+    }
+    if (item.requiredPaths !== undefined && (!Array.isArray(item.requiredPaths) ||
+        Array.from(item.requiredPaths).some((value) => {
+          if (typeof value !== 'string' || !isRepoRelative(value) || value.includes('*')) return true;
+          const file = value.replaceAll('\\', '/');
+          return !item.ownedPaths?.some((entry: string) => {
+            const scope = entry.replaceAll('\\', '/').replace(/\/\*{0,2}$/, '');
+            return file === scope || file.startsWith(scope + '/');
+          });
+        }))) {
+      throw new ProposalStoreError(prefix + '的必改文件必须是授权范围内的具体路径', 400);
+    }
     if (item.ownedPaths && item.ownedPaths.length > 0 && workerPermissions.get(item.workerId) === 'read-only') {
       throw new ProposalStoreError(`${prefix}包含待修改的文件范围，不能指派给只读工人 (${item.workerId})`, 400);
     }
@@ -839,26 +889,36 @@ function nextProposalVersion(task: TaskRecord): number {
 
 /** 在写事务内完整校验输入，再替换清单，并保留旧现场供提交后清理。 */
 function replaceProposalRows(
-  task: TaskRecord, markdown: string, subtasks: readonly ProposalSubtaskInput[], status: TaskStatus
+  task: TaskRecord, markdown: string, subtasks: readonly ProposalSubtaskInput[], status: TaskStatus, snapshot?: ApprovalSnapshot
 ): TaskGitResources & { previous: TaskGitResources } {
   requireEditableTask(task, true);
   validateSubtasks(subtasks);
+  const repo = store.getRepo(task.repoId);
+  if (!repo) throw new ProposalStoreError('方案所属仓库不存在', 409);
+  const fresh = inputSnapshot(task, repo, store.listAttachments(task.id));
+  if (snapshot && (snapshot.inputDigest !== fresh.inputDigest || snapshot.verifyCommand !== fresh.verifyCommand)) {
+    throw new ProposalStoreError('规划期间需求附件或验收配置已变更，请重新规划', 409);
+  }
+  const approvedInput = { ...(snapshot ?? fresh), overlaps: overlappingScopes(subtasks) };
   const previous = gitResources(task);
   const version = nextProposalVersion(task);
   const now = nowIso();
   db.prepare('DELETE FROM subtasks WHERE task_id = ?').run(task.id);
-  const manifest = JSON.stringify(subtasks, ['title', 'prompt', 'workerId', 'ownedPaths', 'wave', 'maxRetries', 'model', 'reasoningEffort']);
+  const manifest = JSON.stringify(subtasks.map((item) => ({ ...item, kind: kindOf(item) })),
+    ['title', 'prompt', 'workerId', 'ownedPaths', 'wave', 'maxRetries', 'model', 'reasoningEffort',
+      'kind', 'requiredPaths', 'acceptance']);
   db.prepare(`
     INSERT INTO subtasks (id, task_id, proposal_version, wave, title, prompt, worker_id, owned_paths,
-      max_retries, model, reasoning_effort, created_at, updated_at)
+      max_retries, model, reasoning_effort, delivery_kind, required_paths, acceptance, created_at, updated_at)
     SELECT ? || '-S' || (item.key + 1), ?, ?, COALESCE(item.value ->> 'wave', 1),
       item.value ->> 'title', item.value ->> 'prompt', item.value ->> 'workerId',
       COALESCE(item.value -> 'ownedPaths', '[]'), COALESCE(item.value ->> 'maxRetries', 2),
-      TRIM(COALESCE(item.value ->> 'model', '')), COALESCE(item.value ->> 'reasoningEffort', ''), ?, ?
+      TRIM(COALESCE(item.value ->> 'model', '')), COALESCE(item.value ->> 'reasoningEffort', ''),
+      item.value ->> 'kind', item.value -> 'requiredPaths', item.value ->> 'acceptance', ?, ?
     FROM json_each(?) AS item
   `).run(task.id, task.id, version, now, now, manifest);
   db.prepare(`UPDATE tasks SET status = ?, proposal_markdown = ?, proposal_version = ?, approval_comment = '',
-    ${clearExecutionSql}, updated_at = ? WHERE id = ?`).run(status, markdown, version, now, task.id);
+    ${clearExecutionSql}, approval_snapshot = ?, updated_at = ? WHERE id = ?`).run(status, markdown, version, JSON.stringify(approvedInput), now, task.id);
   return { ...gitResources(requireTask(task.id)), previous };
 }
 
@@ -1263,25 +1323,51 @@ export const store = {
 
   publishProposal(id: string, input: ProposalExpectation & {
     proposalMarkdown: string;
+    approvalSnapshot?: ApprovalSnapshot;
     subtasks: readonly ProposalSubtaskInput[];
   }): TaskGitResources & { previous: TaskGitResources } {
-    return writeTransaction(db, () => {
+    return updateInTransaction(() => {
       const task = requireTask(id);
       checkExpectation(task, input);
       if (!hasText(input.proposalMarkdown)) throw new ProposalStoreError('方案正文不能为空', 400);
-      return replaceProposalRows(task, input.proposalMarkdown, input.subtasks, 'PENDING_APPROVAL');
+      return replaceProposalRows(task, input.proposalMarkdown, input.subtasks, 'PENDING_APPROVAL', input.approvalSnapshot);
     });
   },
 
   approveProposal(id: string, expectedVersion: number, comment = ''): TaskRecord {
     return writeTransaction(db, () => {
-      const { subtasks } = pendingProposal(id, expectedVersion);
+      const { task, subtasks } = pendingProposal(id, expectedVersion);
+      const repo = this.getRepo(task.repoId);
+      if (!repo || !task.approvalSnapshot) throw new ProposalStoreError('缺少审批快照，请重新发布方案', 409);
+      const current = inputSnapshot(task, repo, this.listAttachments(id));
+      if (current.inputDigest !== task.approvalSnapshot.inputDigest || current.verifyCommand !== task.approvalSnapshot.verifyCommand) {
+        throw new ProposalStoreError('审批输入已变化，请重新生成方案', 409);
+      }
+      const workers = new Map(this.listWorkers().map((worker) => [worker.id, worker]));
+      for (const item of subtasks) {
+        const worker = workers.get(item.workerId);
+        if (!worker || worker.status !== 'AVAILABLE' || (item.kind === 'implement' && worker.permission !== 'workspace-write')) {
+          throw new ProposalStoreError(item.id + ' 的工人不可用或缺少写权限，请重新分配', 409);
+        }
+        if (item.kind === 'verify' && !current.verifyCommand) {
+          throw new ProposalStoreError('验证节点需要配置仓库验收命令，请配置后重新规划', 409);
+        }
+      }
       const now = nowIso();
+      const runId = randomUUID();
       const sites = Object.fromEntries(subtasks.map(({ id }) => [id, randomUUID()]));
+      const manifest = subtasks.map(({ id, title, prompt, workerId, model, reasoningEffort, wave,
+        kind, ownedPaths, requiredPaths, acceptance, maxRetries }) => ({
+        id, executionId: sites[id], title, prompt, workerId, model, reasoningEffort, wave,
+        kind, ownedPaths, requiredPaths, acceptance, maxRetries,
+      }));
+      db.prepare('INSERT INTO delivery_evidence (task_id, run_id, stage, evidence, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(id, runId, 'approval', JSON.stringify({ version: expectedVersion, snapshot: task.approvalSnapshot,
+          manifest, comment, proposal: task.proposalMarkdown }), now);
       db.prepare(`UPDATE subtasks SET execution_id = site.value, updated_at = ?
         FROM json_each(?) AS site WHERE subtasks.id = site.key`).run(now, JSON.stringify(sites));
       db.prepare(`UPDATE tasks SET approved_proposal_version = ?, execution_run_id = ?, status = 'RUNNING',
-        approval_comment = ?, updated_at = ? WHERE id = ?`).run(expectedVersion, randomUUID(), comment, now, id);
+        approval_comment = ?, updated_at = ? WHERE id = ?`).run(expectedVersion, runId, comment, now, id);
       return requireTask(id);
     });
   },
@@ -1366,7 +1452,7 @@ export const store = {
       requireEditableTask(current, false);
       const previous = gitResources(current);
       db.prepare('DELETE FROM subtasks WHERE task_id = ?').run(id);
-      db.prepare(`UPDATE tasks SET status = 'NEW', proposal_markdown = '', approval_comment = '',
+      db.prepare(`UPDATE tasks SET status = 'NEW', proposal_markdown = '', approval_comment = '', approval_snapshot = NULL,
         ${clearExecutionSql}, updated_at = ? WHERE id = ?`).run(nowIso(), id);
       return { task: requireTask(id), previous };
     });
@@ -1491,6 +1577,7 @@ export const store = {
   },
 
   createAttachment(input: Omit<TaskAttachment, 'createdAt'>): TaskAttachment {
+    assertAttachmentEditable(input.taskId);
     const createdAt = nowIso();
     db.prepare(
       `INSERT INTO task_attachments (id, task_id, filename, mime_type, size, file_path, created_at)
@@ -1512,6 +1599,8 @@ export const store = {
   },
 
   deleteAttachment(id: string): void {
+    const attachment = this.getAttachment(id);
+    if (attachment) assertAttachmentEditable(attachment.taskId);
     db.prepare('DELETE FROM task_attachments WHERE id = ?').run(id);
   },
 
@@ -1649,6 +1738,11 @@ export const store = {
       if (typeof diffText !== 'string') throw new ProposalStoreError('审查差异必须是文本', 400);
       if (!subtask.baseSha) throw new ProposalStoreError('子任务尚未绑定执行基线', 409);
       if (sha.length !== subtask.baseSha.length) throw new ProposalStoreError('审查提交与执行基线的 SHA 格式不一致', 400);
+      if (subtask.kind === 'implement') {
+        if (sha === subtask.baseSha || !diffText) throw new ProposalStoreError('开发节点缺少实际交付差异', 409);
+      } else if (sha !== subtask.baseSha || diffText || subtask.verdict !== 'PASS' || !subtask.checkedTree) {
+        throw new ProposalStoreError('只读节点缺少对应基线的通过结论或存在文件改动', 409);
+      }
       if (subtask.status === 'DONE' && subtask.reviewedSha?.toLowerCase() === sha && subtask.diffText === diffText) {
         return subtask;
       }
@@ -1669,7 +1763,7 @@ export const store = {
     id: string,
     expected: SubtaskExecutionExpectation
   ): { subtask: SubtaskRecord; previous: TaskGitResources } {
-    return writeTransaction(db, () => {
+    return updateInTransaction(() => {
       const { plan, subtask } = requireSubtaskExecution(id, expected);
       const task = plan.task;
       if (!['RUNNING', 'PAUSED', 'PAUSED_QUOTA', 'PAUSED_ATTENTION', 'FAILED', 'DONE'].includes(task.status) ||
@@ -1678,6 +1772,10 @@ export const store = {
       }
       const now = nowIso();
       if (task.status === 'DONE') {
+        db.prepare('INSERT INTO delivery_evidence (task_id, run_id, stage, evidence, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(task.id, task.executionRunId, 'previous_delivery', JSON.stringify({
+            mergeCommit: task.mergeCommit, report: task.summaryReport, approval: task.approvalSnapshot,
+          }), now);
         const integratedIds = plan.subtasks.filter((entry) =>
           entry.id !== id && entry.status === 'DONE' && entry.worktreePath).map((entry) => entry.id);
         if (integratedIds.length) {
@@ -1686,6 +1784,7 @@ export const store = {
         }
         db.prepare(`
           UPDATE tasks SET status = ?, execution_run_id = ?, integration_branch = NULL, merge_commit = NULL,
+            approval_snapshot = json_set(approval_snapshot, '$.targetSha', NULL),
             conflict_info = NULL, summary_report = '', updated_at = ? WHERE id = ?
         `).run('RUNNING', randomUUID(), now, task.id);
       } else if (subtask.branchName && task.conflictInfo?.sourceBranch === subtask.branchName) {
@@ -1696,6 +1795,7 @@ export const store = {
       const row = db.prepare(`
         UPDATE subtasks SET execution_id = ?, worktree_path = NULL, branch_name = NULL, session_id = NULL,
           base_sha = NULL, reviewed_sha = NULL, status = ?, retry_count = 0, last_output = '',
+          verdict = NULL, checked_tree = NULL, review_summary = NULL,
           diff_text = '', error_message = NULL, updated_at = ? WHERE id = ? RETURNING *
       `).get(randomUUID(), 'PENDING', now, id)!;
       return { subtask: mapSubtask(row), previous: plan };

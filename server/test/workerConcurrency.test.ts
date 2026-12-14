@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
-import type { ProposalSubtaskInput, TaskRecord, WorkerProfile } from '../src/types.js';
+import type { ProposalSubtaskInput, SubtaskRecord, TaskRecord, WorkerProfile } from '../src/types.js';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'hub-slots-'));
 const savedData = process.env.AGENT_HUB_DATA_DIR;
@@ -21,6 +21,8 @@ const {
   resumeApprovedTask, runApprovedTask,
 } = await import('../src/orchestrator.js');
 const { registerApplication } = await import('../src/application.js');
+const { actionCard, captureActionScope, offerAction, queueAction, activeActionReceipts, recoverSupervisorActions } =
+  await import('../src/supervisorActions.js');
 const app = Fastify();
 
 before(async () => {
@@ -175,6 +177,117 @@ function status(task: TaskRecord, expected: TaskRecord['status']) {
 function post(url: string, payload?: object) {
   return app.inject({ method: 'POST', url, headers: { host: 'localhost' }, payload });
 }
+
+function actionBinding(task: TaskRecord, site: SubtaskRecord) {
+  return {
+    actionId: 'manual-' + crypto.randomUUID(), proposalVersion: task.proposalVersion,
+    executionRunId: task.executionRunId, executionId: site.executionId, revision: site.updatedAt,
+  };
+}
+
+test('跨进程恢复仅重放有等待凭据的原转派，取消、现场过期和重复确认不能多派', async (t) => {
+  const f = fixture(t);
+  const original = f.worker('原工人');
+  const worker = f.worker('接手工人');
+  const jobs = ['resume', 'cancel', 'stale', 'rework'].map((tag) => {
+    const task = f.task([item(tag === 'rework' ? worker : original, tag)]);
+    const site = subtask(task, tag);
+    if (tag !== 'cancel') store.updateTask(task.id, { status: 'PAUSED_ATTENTION' });
+    const binding = actionBinding(task, site);
+    const action = tag === 'rework'
+      ? { type: 'rework_subtask', subtaskId: site.id, instruction: '保留原始返工', binding }
+      : { type: 'reassign_subtask', subtaskId: site.id, targetWorkerId: worker, instruction: '保留原始交接', binding };
+    return { tag, task, action, url: `/api/tasks/${task.id}/actions/${binding.actionId}/resume` };
+  });
+  // 临时进程占满名额后只完成入队，退出时丢失整个内存队列。
+  const child = [
+    "import { requestWorkerSlot } from './server/src/workerSlots.ts';",
+    "import { dispatchSupervisorAction, pauseRunningTask } from './server/src/orchestrator.ts';",
+    "const { worker, jobs } = JSON.parse(process.argv[1]);",
+    "await requestWorkerSlot(worker, () => 1).ready;",
+    "for (const { tag, task, action } of jobs) {",
+    "  const result = await dispatchSupervisorAction(task.id, action, true);",
+    "  if (result.status !== 'queued') throw new Error('测试指令没有排队');",
+    "  if (tag === 'cancel') await pauseRunningTask(task.id);",
+    "}",
+  ].join('\n');
+  execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', child, JSON.stringify({ worker, jobs })],
+    { cwd: path.resolve(import.meta.dirname, '../..'), windowsHide: true, stdio: 'pipe' });
+  recoverSupervisorActions();
+  assert.deepEqual(f.history(), []);
+  for (const { tag, task, action, url } of jobs) {
+    const [receipt] = activeActionReceipts(task);
+    assert.equal(receipt.status, 'interrupted');
+    assert.throws(() => resumeApprovedTask(task.id), /监工指令中断/);
+    if (tag === 'cancel') {
+      assert.equal(receipt.recovery, undefined);
+      continue;
+    }
+    assert.equal(receipt.recovery?.workerId, worker);
+    const body = { token: receipt.recovery!.token, instruction: '客户端不能改写指令' };
+    assert.equal((await post(url, { token: '错误凭据' })).statusCode, 409);
+    if (tag === 'stale') {
+      store.updateSubtask(action.subtaskId, { prompt: '已由其他操作更新' });
+      assert.equal((await post(url, body)).statusCode, 409);
+      assert.equal(subtask(task, tag).workerId, original);
+      assert.equal(activeActionReceipts(task)[0].recovery, undefined);
+      continue;
+    }
+    const accepted = await post(url, body);
+    assert.equal(accepted.statusCode, 200, accepted.body);
+    assert.equal(accepted.json().receipt.actionId, action.binding.actionId);
+    assert.equal(accepted.json().receipt.status, 'applied');
+    assert.deepEqual((await post(url, body)).json(), accepted.json());
+    const started = await f.started(tag);
+    assert.equal(started.worker, worker);
+    const prompt = subtask(task, tag).prompt;
+    assert.ok(prompt.endsWith(action.instruction));
+    assert.doesNotMatch(prompt, /客户端不能改写/);
+    f.release(started);
+    await until(() => !hasActiveExecution(task.id), '已恢复指令运行结束');
+    status(task, 'DONE');
+  }
+  assert.deepEqual(f.history().filter((entry) => entry.kind === 'start').map((entry) => entry.tag), ['resume', 'rework']);
+});
+
+test('监工卡片过期和重复提交均不能派发，重启中断后须明确重新下发', async (t) => {
+  const f = fixture(t);
+  const old = f.worker('原实例');
+  const replacement = f.worker('接手实例');
+  const task = f.task([item(old, 'resume')]);
+  const site = subtask(task, 'resume');
+  store.updateTask(task.id, { status: 'PAUSED_ATTENTION' });
+  const url = `/api/tasks/${task.id}/actions`;
+  const action = { type: 'reassign_subtask' as const, subtaskId: site.id, targetWorkerId: replacement };
+  const message = store.appendMessage(task.id, { role: 'assistant', mode: 'diagnose', workerId: old, subtaskId: site.id,
+    content: '建议转派\n```hub-action\n' + JSON.stringify(action) + '\n```' });
+  offerAction(message, captureActionScope(task.id)!, action);
+  const card = { ...action, ...actionCard(message) };
+  assert.equal((await post(url, action)).statusCode, 409);
+  for (const patch of [{ executionId: '旧现场' }, { executionRunId: '旧轮次' }, { proposalVersion: 0 }]) {
+    assert.equal((await post(url, { ...card, binding: { ...card.binding, ...patch } })).statusCode, 409);
+  }
+  queueAction(task.id, action, card.binding!, true);
+  assert.equal((await post(url, card)).json().receipt.status, 'queued');
+  recoverSupervisorActions();
+  assert.equal(actionCard(message)?.receipt.status, 'interrupted');
+  assert.throws(() => resumeApprovedTask(task.id), /监工指令中断/);
+  assert.equal((await post(url, card)).statusCode, 409);
+  assert.equal(subtask(task, 'resume').workerId, old);
+  assert.equal(f.history().length, 0);
+
+  const renewed = { ...action, binding: actionBinding(task, site) };
+  const accepted = await post(url, renewed);
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal(accepted.json().receipt.status, 'applied');
+  assert.equal(actionCard(message)?.receipt.status, 'superseded');
+  assert.ok(activeActionReceipts(task).every((entry) => entry.status !== 'interrupted'));
+  const started = await f.started('resume');
+  assert.equal(started.worker, replacement);
+  assert.deepEqual((await post(url, renewed)).json(), accepted.json());
+  assert.equal(f.history().length, 1);
+  f.release(started);
+});
 
 async function updateWorker(workerId: string, patch: Partial<Pick<WorkerProfile, 'status' | 'maxConcurrency'>>) {
   const response = await post('/api/workers', { ...store.getWorker(workerId), ...patch });
@@ -476,7 +589,8 @@ for (const [workerStatus, reason] of [['DISABLED', '已停用'], ['AUTH_EXPIRED'
     const site = subtask(legacy, 'legacy');
     store.updateSubtask(site.id, { sessionId: '历史会话', worktreePath: store.getRepo(legacy.repoId)!.path });
     const chatInput = { mode: 'subtask_resume' as const, subtaskId: site.id, message: '工单编号=chat' };
-    const action = { type: 'reassign_subtask', subtaskId: subtask(repair, 'repair').id, targetWorkerId: workerId };
+    const action = { type: 'reassign_subtask', subtaskId: subtask(repair, 'repair').id, targetWorkerId: workerId,
+      binding: actionBinding(repair, subtask(repair, 'repair')) };
     const message = new RegExp(`${reason}.*转派`);
 
     const running = runApprovedTask(normal);
@@ -588,7 +702,8 @@ test('没有队列的工人停用后，首次派发立即失败并释放预留',
   assert.equal(subtask(task, 'first').worktreePath, null);
   assert.equal(hasActiveExecution(task.id), false);
 
-  const action = { type: 'rework_subtask', subtaskId: subtask(task, 'first').id, instruction: '恢复执行' };
+  const action = { type: 'rework_subtask', subtaskId: subtask(task, 'first').id, instruction: '恢复执行',
+    binding: actionBinding(task, subtask(task, 'first')) };
   const immediate = await post(`/api/tasks/${task.id}/actions`, action);
   assert.equal(immediate.statusCode, 409, immediate.body);
   assert.match(immediate.json().error, /已停用.*转派/);

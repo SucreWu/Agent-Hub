@@ -91,7 +91,7 @@ async function start(): Promise<void> {
     const loadModels = await registerCliModels(app);
     await app.register(registerApplication, { port: address.port });
     await app.ready();
-    recoverApplication();
+    await recoverApplication();
     loadModels();
     publishRecord();
     app.server.off('connection', rejectConnection);

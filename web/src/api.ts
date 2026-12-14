@@ -66,6 +66,14 @@ export interface TaskRecord {
   status: string;
   proposalMarkdown: string;
   proposalVersion: number;
+  approvedProposalVersion?: number | null;
+  approvalSnapshot?: {
+    targetBranch: string;
+    targetSha: string | null;
+    verifyCommand: string;
+    attachmentCount: number;
+    overlaps: string[];
+  } | null;
   approvalComment: string;
   integrationBranch: string | null;
   conflictInfo?: { sourceBranch: string; targetBranch: string; files: string[] } | null;
@@ -310,7 +318,7 @@ export function planTask(
 }
 
 export type ProposalChange =
-  | { type: 'approve' | 'reject'; comment: string }
+  | { type: 'approve' | 'reject'; comment: string; allowUnverified?: boolean }
   | ({ type: 'assign'; subtaskId: string; workerId: string } & Partial<ModelConfig>)
   | ({ type: 'configure'; subtaskId: string } & Partial<ModelConfig>);
 
@@ -341,7 +349,8 @@ export function submitProposalChange(
   }
   return api(`/api/tasks/${encodeURIComponent(task.id)}/${change.type}`, {
     method: 'POST',
-    body: JSON.stringify({ comment: change.comment, proposalVersion }),
+    body: JSON.stringify({ comment: change.comment, proposalVersion,
+      allowUnverified: change.type === 'approve' && change.allowUnverified ? true : undefined }),
   }, { idempotencyKey });
 }
 

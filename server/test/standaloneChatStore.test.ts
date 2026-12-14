@@ -51,21 +51,17 @@ function upload(chat: InstanceType<typeof StandaloneChatStore>, sessionId: strin
   return chat.uploadAttachment(sessionId, Readable.from([Buffer.from('abc')]), { ...meta, filename });
 }
 
-test('旧库迁移可重复执行，保留原记录并建立可独立使用的索引', async (t) => {
+test('旧库重复迁移保留旧任务、聊天轮次和事件，独立聊天用量不绑定任务', async (t) => {
   const { database, chat } = await fixture(t);
   assert.throws(() => chat.createSession('不存在'), { statusCode: 404 });
   const session = chat.createSession('worker-1');
   const { turn } = chat.sendTurn(session.id, input('请求'));
-  database.exec('DELETE FROM tasks');
-  database.prepare('INSERT INTO tasks VALUES (?, ?)').run('T-1', '旧任务');
   migrateStandaloneChatStore(database);
   migrateStandaloneChatStore(database);
   assert.equal(database.prepare('SELECT title FROM tasks').get()?.title, '旧任务');
   assert.deepEqual(chat.getTurn(session.id, turn.id), turn);
   assert.deepEqual(chat.listTurnEvents(session.id, turn.id).map((event) => event.kind), ['state']);
   assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), []);
-  assert.ok(database.prepare('PRAGMA index_list(standalone_chat_turns)').all()
-    .some((index) => index.name === 'idx_standalone_chat_active' && index.unique === 1 && index.partial === 1));
   const usage = store.recordCliUsage({ source: 'standalone_chat', engine: 'codex', workerId: 'codex-main', outputTokens: 3 });
   assert.deepEqual([usage.source, usage.taskId, usage.subtaskId], ['standalone_chat', null, null]);
 });
@@ -99,15 +95,17 @@ test('失败发送回滚轮次和部分附件绑定，同一请求可重试且�
   ]) {
     assert.throws(() => chat.sendTurn(session.id, changed), { statusCode: 409, message: /不同的聊天内容/ });
   }
-  assert.throws(() => chat.sendTurn(session.id, input('另一请求')), { statusCode: 409, message: /活动轮次/ });
+  const waiting = chat.sendTurn(session.id, input('另一请求'));
+  assert.equal(waiting.turn.status, 'queued');
   assert.equal(chat.startTurn(session.id, turn.id)?.seq, 2);
-  assert.throws(() => chat.sendTurn(session.id, input('另一请求')), { statusCode: 409, message: /活动轮次/ });
+  assert.equal(chat.sendTurn(session.id, input('另一请求')).created, false);
+  assert.equal(chat.getTurn(session.id, waiting.turn.id)?.startedAt, null);
   const other = chat.createSession('worker-1');
   assert.equal(chat.sendTurn(other.id, input(requested.requestId)).created, true);
   chat.finishTurn(session.id, turn.id, { status: 'completed', finalText: '完成' });
   assert.equal(chat.sendTurn(session.id, requested).turn.status, 'completed');
   assert.throws(() => chat.sendTurn(session.id, input('重用已发送', [first.id])), { statusCode: 409 });
-  assert.equal(chat.sendTurn(session.id, input('另一请求')).created, true);
+  assert.equal(chat.getNextQueuedTurn(session.id)?.id, waiting.turn.id);
 });
 
 test('会话和轮次按插入顺序稳定翻页，原生会话编号仅能由服务端单独读取', async (t) => {

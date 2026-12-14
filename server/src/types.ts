@@ -190,7 +190,22 @@ export interface MergeConflictInfo {
   conflictFiles: string[];
 }
 
+/** 供用户批准的执行输入，摘要覆盖需求和附件，空目标只用于非 Git 规划或历史内部调用。 */
+export interface ApprovalSnapshot {
+  targetSha: string | null;
+  targetBranch: string;
+  verifyCommand: string;
+  inputDigest: string;
+  contentDigest: string | null;
+  attachmentCount: number;
+  overlaps: string[];
+}
+
+export type DeliveryKind = 'implement' | 'review' | 'verify';
+export type ReviewVerdict = 'PASS' | 'REJECT' | 'UNKNOWN';
+
 export interface TaskRecord {
+  approvalSnapshot?: ApprovalSnapshot | null;
   id: string;
   repoId: string;
   /** 任务目标分支（为空时回退仓库默认分支或 main）。 */
@@ -231,6 +246,12 @@ export interface TaskAttachment {
 export type ChatAttachmentMetadata = Omit<TaskAttachment, 'filePath'>;
 
 export interface SubtaskRecord {
+  kind: DeliveryKind;
+  requiredPaths: string[];
+  acceptance: string;
+  verdict: ReviewVerdict | null;
+  checkedTree: string | null;
+  reviewSummary: string;
   id: string;
   taskId: string;
   /** 此子任务所属的方案版本，无法确认历史归属时为空。 */
@@ -304,6 +325,23 @@ export interface ChatSession {
   updatedAt: string;
 }
 
+/** 卡片生成时或人工发起时看到的方案与现场，修改时间用来区分同一现场的多次返工。 */
+export interface ActionBinding {
+  actionId: string;
+  proposalVersion: number;
+  executionRunId: string | null;
+  executionId: string | null;
+  revision: string;
+}
+
+/** 已应用仅表示派工指令已写入，执行结果仍由子任务提供。 */
+export interface ActionReceipt {
+  actionId: string;
+  subtaskId: string | null;
+  status: 'offered' | 'queued' | 'applied' | 'failed' | 'interrupted' | 'superseded';
+  detail: string;
+}
+
 export type SupervisorAction =
   | { type: 'rework_subtask'; subtaskId: string; instruction: string; sessionMode?: 'resume' | 'fresh' }
   | { type: 'reassign_subtask'; subtaskId: string; targetWorkerId: string; instruction?: string }
@@ -328,7 +366,7 @@ export interface TaskMessage {
   mode: TaskChatMode;
   role: 'user' | 'assistant';
   content: string;
-  action?: SupervisorAction;
+  action?: SupervisorAction & { binding?: ActionBinding; receipt?: ActionReceipt };
   requestId?: string;
   turnId?: string;
   deliveryMode?: MessageDeliveryMode;
@@ -356,6 +394,11 @@ export interface StoredTurn {
 }
 
 export interface ProposalSubtaskInput {
+  kind?: DeliveryKind;
+  /** 必须实际变更的具体文件，均须在授权范围内。 */
+  requiredPaths?: string[];
+  /** 可由审查者独立检查的验收条件。 */
+  acceptance?: string;
   title: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;

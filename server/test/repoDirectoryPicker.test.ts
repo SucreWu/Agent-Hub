@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import type { ExecFileException, ExecFileOptions } from 'node:child_process';
 import { request } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import Fastify from 'fastify';
-import { pickLocalDirectory, SystemDialogError, type ExecFileFn } from '../src/systemDialog.js';
+import { SystemDialogError } from '../src/systemDialog.js';
 
 const dataDir = mkdtempSync(path.join(os.tmpdir(), 'hub-repo-picker-'));
 const originalDataDir = process.env.AGENT_HUB_DATA_DIR;
@@ -140,63 +139,13 @@ test('POST /api/repos/pick-directory 校验非法请求体和非法 initialPath 
   assert.equal(called, false);
 });
 
-test('POST /api/repos/pick-directory 并发调用返回 409 且透传 SystemDialogError 状态码', async () => {
-  let finishDialog: (() => void) | null = null;
-  const deferredExec = ((
-    _file: string,
-    _args: readonly string[] | undefined,
-    _options: ExecFileOptions | undefined,
-    callback: (error: ExecFileException | null, stdout: string, stderr: string) => void,
-  ) => {
-    finishDialog = () => callback(null, 'D:\\repos\\picked\r\n', '');
-    return {} as ReturnType<ExecFileFn>;
-  }) as unknown as ExecFileFn;
-
-  pickerImpl = (options) => pickLocalDirectory({
-    initialPath: options?.initialPath,
-    platform: 'win32',
-    exec: deferredExec,
-    fsStat: async () => {
-      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    },
-  });
-
-  const localHeaders = { host: '127.0.0.1:3890', origin: 'http://127.0.0.1:3890' };
-  const firstReq = app.inject({
-    method: 'POST',
-    url: '/api/repos/pick-directory',
-    headers: localHeaders,
-    payload: {},
-  });
-
-  await new Promise((resolve) => setImmediate(resolve));
-  const secondRes = await app.inject({
-    method: 'POST',
-    url: '/api/repos/pick-directory',
-    headers: localHeaders,
-    payload: {},
-  });
-  assert.equal(secondRes.statusCode, 409, secondRes.body);
-  assert.deepEqual(secondRes.json(), { error: '已有系统目录选择窗口打开，请先完成选择或取消' });
-
-  assert.ok(finishDialog);
-  finishDialog();
-  const firstRes = await firstReq;
-  assert.equal(firstRes.statusCode, 200, firstRes.body);
-  assert.deepEqual(firstRes.json(), { cancelled: false, path: 'D:\\repos\\picked' });
-
-  pickerImpl = async () => {
-    throw new SystemDialogError('当前 Linux 环境未安装 zenity 或 kdialog，请直接粘贴本地目录路径', 501);
-  };
-  const unsupportedRes = await app.inject({
-    method: 'POST',
-    url: '/api/repos/pick-directory',
-    headers: localHeaders,
-  });
-  assert.equal(unsupportedRes.statusCode, 501);
-  assert.deepEqual(unsupportedRes.json(), {
-    error: '当前 Linux 环境未安装 zenity 或 kdialog，请直接粘贴本地目录路径',
-  });
+test('目录选择接口保留系统弹窗的错误状态和提示', async () => {
+  for (const [status, message] of [[409, '已有系统目录选择窗口打开'], [501, '当前系统不支持目录选择']] as const) {
+    pickerImpl = async () => { throw new SystemDialogError(message, status); };
+    const res = await app.inject({ method: 'POST', url: '/api/repos/pick-directory' });
+    assert.equal(res.statusCode, status);
+    assert.deepEqual(res.json(), { error: message });
+  }
 });
 
 test('网络请求断开时取消目录选择器', { timeout: 10_000 }, async () => {

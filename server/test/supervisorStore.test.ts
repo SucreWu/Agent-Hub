@@ -219,8 +219,9 @@ test('任务删除中止上传并清除草稿、已绑定文件、消息和服�
   source.write(Buffer.from('任务删除前收到的数据'));
   await waitForPartialFile(before);
   assert.equal(store.deleteTask(task.id), true);
-  const reused = newTask();
-  assert.equal(reused.id, task.id);
+  const replacement = newTask();
+  assert.notEqual(replacement.id, task.id);
+  assert.deepEqual(store.listMessages(replacement.id), []);
   await stopped;
 
   assert.equal(source.destroyed, true);

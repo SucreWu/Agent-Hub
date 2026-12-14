@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createConnection } from 'node:net';
 import os from 'node:os';
@@ -9,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { displayManagedPath, resolveRuntimeDir } from '../src/runtimePaths.js';
 
 const installDir = realpathSync.native(fileURLToPath(new URL('../..', import.meta.url)));
 const sourceEntry = path.join(installDir, 'server', 'src', 'index.ts');
@@ -38,9 +40,16 @@ function finished(child: ChildProcess) {
 }
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(path.join(os.tmpdir(), 'agent hub 实例测试 '));
+  const parent = realpathSync.native(os.tmpdir());
+  const root = mkdtempSync(path.join(parent, 'agent hub 实例测试 '));
+  const links = new Map<string, string>();
   const children: ChildProcess[] = [];
   const databases: DatabaseSync[] = [];
+  function link(target: string, name: string) {
+    assert.ok(path.resolve(name).startsWith(root + path.sep));
+    symlinkSync(target, name, process.platform === 'win32' ? 'junction' : 'dir');
+    links.set(name, realpathSync.native(target));
+  }
   t.after(async () => {
     for (const child of children) {
       if (child.pid && !finished(child)) {
@@ -49,7 +58,17 @@ function fixture(t: TestContext) {
       }
     }
     for (const db of databases) db.close();
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    assert.equal(realpathSync.native(root), root);
+    assert.equal(path.dirname(root), parent);
+    // 副本的依赖联接指向真实安装。先核实并拆除本用例建立的链接，只递归清理临时现场。
+    for (const [name, target] of links) {
+      assert.ok(lstatSync(name).isSymbolicLink());
+      assert.equal(realpathSync.native(name), target);
+      unlinkSync(name);
+    }
+    // 停止脚本退出后，Windows 可能暂时仍占用安装目录，异步等待句柄释放并将最终清理失败交还测试。
+    await rm(root, { recursive: true, maxRetries: 10, retryDelay: 100 });
+    assert.ok(!existsSync(root), '临时实例目录未清理');
   });
 
   function run(args: string[], env: NodeJS.ProcessEnv = process.env) {
@@ -83,7 +102,7 @@ function fixture(t: TestContext) {
     }, '外部监听者');
     return { ...service, port: actualPort };
   }
-  return { root, start, connect, external };
+  return { root, start, connect, external, link };
 }
 
 type Service = ReturnType<ReturnType<typeof fixture>['start']>;
@@ -149,6 +168,28 @@ function snapshot(db: DatabaseSync) {
   };
 }
 
+test('从其他目录启动仍按安装位置解析运行目录，嵌套工作树优先显示自身相对路径', (t) => {
+  const cwd = process.cwd();
+  const env = process.env;
+  t.after(() => {
+    process.chdir(cwd);
+    process.env = env;
+  });
+  process.chdir(os.tmpdir());
+  process.env = { ...env };
+  delete process.env.AGENT_HUB_DATA_DIR;
+  delete process.env.AGENT_HUB_WORKTREES_DIR;
+  for (const name of ['data', 'worktrees'] as const) assert.equal(resolveRuntimeDir(name), path.join(installDir, name));
+  const runtime = path.join(installDir, 'runtime');
+  process.env.AGENT_HUB_DATA_DIR = 'runtime';
+  process.env.AGENT_HUB_WORKTREES_DIR = path.join(runtime, 'trees');
+  assert.equal(resolveRuntimeDir('data'), runtime);
+  assert.equal(displayManagedPath(path.join(runtime, '附件')), 'data/附件');
+  assert.equal(displayManagedPath(path.join(runtime, 'trees', 'T-001', '子任务')), 'worktrees/T-001/子任务');
+  const other = path.join(installDir, 'runtime-other', '附件');
+  assert.equal(displayManagedPath(other), other);
+});
+
 test('锁库存在写事务时不加载会创建业务文件的模块', async (t) => {
   const f = fixture(t);
   const dir = path.join(f.root, '首次启动');
@@ -175,7 +216,7 @@ test('同数据目录在相同及不同端口均拒绝竞争，异常退出后�
   seed(db);
   const before = snapshot(db);
   const alias = path.join(f.root, '目录别名');
-  symlinkSync(dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.link(dir, alias);
   for (const [sameDataDir, port] of [[dir, record.port], [alias, 0]] as const) {
     await assertFailed(f.start(sameDataDir, port), /数据目录.*占用/);
     assert.deepEqual(snapshot(db), before);
@@ -260,7 +301,7 @@ function batch(which: 'start' | 'stop', installation: string, dataDir: string, p
   return { code: result.status, output };
 }
 
-function prepareCopy(installation: string) {
+function prepareCopy(installation: string, link: ReturnType<typeof fixture>['link']) {
   const sourceDir = path.join(installDir, 'server', 'src');
   const sourceFiles = readdirSync(sourceDir, { recursive: true, withFileTypes: true })
     .filter((item) => item.isFile()).map((item) => path.relative(installDir, path.join(item.parentPath, item.name)));
@@ -272,7 +313,7 @@ function prepareCopy(installation: string) {
   }
   const require = createRequire(import.meta.url);
   const modules = path.dirname(path.dirname(require.resolve('typescript/package.json')));
-  symlinkSync(modules, path.join(installation, 'node_modules'), 'junction');
+  link(modules, path.join(installation, 'node_modules'));
   writeFileSync(path.join(installation, 'package.json'), JSON.stringify({
     private: true, scripts: { build: 'tsc -p server/tsconfig.json' },
   }), 'utf8');
@@ -319,7 +360,7 @@ test('Windows 停止脚本核实进程身份和安装路径，仅终止当前实
 
   const copy = path.join(f.root, '另一份 安装');
   const otherData = path.join(f.root, '另一份 数据');
-  prepareCopy(copy);
+  prepareCopy(copy, f.link);
   try {
     const start = batch('start', copy, otherData, 0);
     assert.equal(start.code, 0, start.output);

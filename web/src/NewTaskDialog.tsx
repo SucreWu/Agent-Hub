@@ -261,7 +261,7 @@ export function NewTaskDialog({ open, repoId, repos = [], siyuanGroups = [], onC
     try {
       let job = created;
       if (!job) {
-        // 服务端建单会立即启动自动规划，带附件时先建单并等附件上传完成。
+        // 只推迟首次规划，保留原架构师，便于打回后由同一实例重规划。
         const hasFiles = files.length > 0;
         const task = await api<TaskRecord>('/api/tasks', {
           method: 'POST',
@@ -269,7 +269,8 @@ export function NewTaskDialog({ open, repoId, repos = [], siyuanGroups = [], onC
             repoId: activeRepoId,
             title: title.trim(),
             requirement: requirement.trim(),
-            architectDriver: hasFiles ? 'manual' : driver,
+            architectDriver: driver,
+            ...(hasFiles && architectWorkers[driver] ? { deferPlanning: true } : {}),
             siyuanNotebookId: groupId || null,
             ...(chosenBranch ? { targetBranch: chosenBranch, createBranchIfMissing: true } : {}),
           }),

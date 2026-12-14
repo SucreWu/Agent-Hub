@@ -117,15 +117,6 @@ test('旧库按最大数值任务号初始化，删除最高号并重跑迁移�
   assert.equal(newTask().id, 'T-1002');
 });
 
-test('直接替换明细时第二条插入故障会恢复旧记录及其会话', () => {
-  const { id } = newTask();
-  const [subtask] = store.replaceSubtasks(id, [first]);
-  store.upsertSupervisorCliSession(id, first.workerId, subtask.id, '替换前的子任务会话');
-  const before = snapshot(id);
-  withSecondInsertFault(() => store.replaceSubtasks(id, [second, first]));
-  assert.deepEqual(snapshot(id), before);
-});
-
 test('迁移保留历史完结依据，暂停无法证明版本和基线的旧执行，重复运行结果稳定', () => {
   const done = snapshot('T-999');
   assert.equal(done.task?.status, 'DONE');
@@ -283,8 +274,22 @@ test('批准和派发均拒绝空清单及混版清单', () => {
   }
 });
 
+test('存储层拒绝把未给出 PASS 的只读节点或空交付开发节点登记为完成', () => {
+  const { task } = pendingProposal([first, second]);
+  const running = store.approveProposal(task.id, task.proposalVersion);
+  for (const item of store.listSubtasks(task.id)) {
+    const expected = { expectedVersion: task.proposalVersion, executionRunId: running.executionRunId!, executionId: item.executionId! };
+    const sha = 'a'.repeat(40);
+    store.bindSubtaskExecution(item.id, expected, {
+      worktreePath: path.join(worktreesDir, item.id), branchName: item.id, baseSha: sha,
+    });
+    assert.throws(() => store.recordSubtaskReview(item.id, expected, sha, ''), { statusCode: 409 });
+    assert.equal(store.getSubtask(item.id)?.status, 'RUNNING');
+  }
+});
+
 test('子任务基线与审查结果保存完整 SHA，返工更换现场后旧标识失效', () => {
-  const { task, subtasks: [subtask] } = pendingProposal([first]);
+  const { task, subtasks: [subtask] } = pendingProposal([{ ...first, ownedPaths: ['server/src'] }]);
   const running = store.approveProposal(task.id, task.proposalVersion);
   const expected = {
     expectedVersion: task.proposalVersion, executionRunId: running.executionRunId!,
@@ -378,7 +383,7 @@ test('兼容入口改派待审工人后，旧版本不能获批', () => {
 });
 
 test('已完成任务返工分配新轮次，旧审查与工作树归属可从快照核对', () => {
-  const { task } = pendingProposal();
+  const { task } = pendingProposal([{ ...first, ownedPaths: ['server/src'] }, second]);
   const running = store.approveProposal(task.id, task.proposalVersion);
   const expectedRun = { expectedVersion: task.proposalVersion, executionRunId: running.executionRunId! };
   const subtasks = store.listSubtasks(task.id);
@@ -403,7 +408,7 @@ test('已完成任务返工分配新轮次，旧审查与工作树归属可从�
   assert.equal(store.getExecutionPlan(task.id, task.proposalVersion, reopened.executionRunId!).subtasks.length, 2);
 });
 
-test('替换与删除返回所属 Git 资源，成功替换的明细从干净现场开始', () => {
+test('替换失败保留原现场和会话，替换成功与删除时返回原 Git 资源', () => {
   const { task, subtasks: [old] } = pendingProposal([first]);
   const tree = path.join(worktreesDir, '待回收工作树');
   store.updateTask(task.id, {
@@ -412,6 +417,10 @@ test('替换与删除返回所属 Git 资源，成功替换的明细从干净现
   });
   store.updateSubtask(old.id, { branchName: '待回收分支', worktreePath: tree });
   store.upsertSupervisorCliSession(task.id, first.workerId, old.id, '旧会话');
+  const before = snapshot(task.id);
+  withSecondInsertFault(() => store.replaceSubtasks(task.id, [second, first]));
+  assert.deepEqual(snapshot(task.id), before);
+
   const replacement = store.replaceSubtasksWithResources(task.id, [second]);
   assert.equal(replacement.previous.task.integrationBranch, '待回收集成分支');
   assert.equal(replacement.previous.subtasks[0].worktreePath, tree);

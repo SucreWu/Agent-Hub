@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { isQuotaOrRateLimitMessage } from '../src/quota.js';
+import { classifyCliError, isQuotaOrRateLimitMessage } from '../src/quota.js';
 import type { ProposalSubtaskInput } from '../src/types.js';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'hub-run-'));
@@ -19,6 +19,7 @@ const {
   resumeApprovedTask, runApprovedTask,
 } = await import('../src/orchestrator.js');
 const { reviewCommit } = await import('../src/git.js');
+const { requestWorkerSlot } = await import('../src/workerSlots.js');
 
 after(async () => {
   // 编排收尾会在下一轮事件循环检查监工队列，等该查询结束后再关闭临时数据库。
@@ -78,7 +79,7 @@ if (plan.fail) {
   process.stderr.write(typeof plan.fail === 'string' ? plan.fail : '模拟工人中断');
   process.exit(1);
 }
-process.stdout.write('已交付');
+if (!plan.output) process.stdout.write('已交付');
 `, 'utf8');
 
 const windows = process.platform === 'win32';
@@ -161,6 +162,186 @@ async function idle(id: string) {
   return store.getTask(id)!;
 }
 
+test('验收暂停时集成分支被手动追加未授权提交，恢复拒绝合入并保留现场', async () => {
+  const ready = path.join(root, '通过验收');
+  const { repo, repoId, base } = repository(`if (!require('node:fs').existsSync(${JSON.stringify(ready)})) process.exit(1);`);
+  const w = worker({ files: { 'ok.txt': '授权成果' } });
+  const id = task(repoId);
+  await runApprovedTask(approve(id, [item(w, ['ok.txt'])]));
+  const firstPause = paused(id);
+  assert.match(firstPause.summaryReport, /候选校验命令失败/);
+  const branch = firstPause.integrationBranch!;
+  const recorded = git(repo, 'rev-parse', 'refs/agent-hub/heads/' + branch);
+  assert.equal(recorded, git(repo, 'rev-parse', branch));
+  git(repo, 'switch', branch);
+  writeFileSync(path.join(repo, 'outside.txt'), '未授权改动');
+  git(repo, 'add', 'outside.txt');
+  git(repo, 'commit', '-m', '手动修改集成分支');
+  git(repo, 'switch', 'main');
+  writeFileSync(ready, '可以通过校验');
+  resumeApprovedTask(id);
+  await idle(id);
+  assert.match(paused(id).summaryReport, /集成分支已偏离/);
+  assert.equal(git(repo, 'rev-parse', 'main'), base);
+  assert.equal(git(repo, 'show', branch + ':outside.txt'), '未授权改动');
+  assert.equal(git(repo, 'rev-parse', 'refs/agent-hub/heads/' + branch), recorded);
+  assert.equal(w.calls().length, 1);
+});
+
+test('发布事务进行时拒绝暂停，完成后本地提交和数据库一致', async () => {
+  const { hasPendingDelivery } = await import('../src/deliveryJournal.js');
+  const { pauseRunningTask } = await import('../src/orchestrator.js');
+  const { repo, repoId, base } = repository();
+  const w = worker({ files: { 'ok.txt': '交付成果' } });
+  const id = task(repoId);
+  const approved = approve(id, [item(w, ['ok.txt'])]);
+  const running = runApprovedTask(approved);
+  try {
+    await until(() => !hasActiveExecution(id) || hasPendingDelivery(approved), '目标进入发布事务');
+    assert.ok(hasPendingDelivery(approved), store.getTask(id)?.summaryReport);
+    await assert.rejects(pauseRunningTask(id), /暂时无法暂停/);
+  } finally {
+    await running;
+  }
+  assert.notEqual(done(id, repo).mergeCommit, base);
+  assert.equal(hasPendingDelivery(approved), false);
+});
+
+test('重启对账仅补记已经落地的候选，未发布的中断仍暂停且不重放 Git 命令', async () => {
+  const { beginDelivery, hasPendingDelivery } = await import('../src/deliveryJournal.js');
+  const { recoverApplication } = await import('../src/recoverApplication.js');
+  for (const published of [true, false]) {
+    const { repo, repoId, base } = repository();
+    const w = worker({ files: { 'ok.txt': '交付成果' } });
+    const id = task(repoId);
+    const approved = approve(id, [item(w, ['ok.txt'])]);
+    git(repo, 'switch', '-c', 'candidate');
+    writeFileSync(path.join(repo, 'ok.txt'), '交付成果');
+    git(repo, 'add', 'ok.txt');
+    git(repo, 'commit', '-m', '产生已验收候选');
+    const candidate = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'switch', 'main');
+    store.updateTask(id, { status: 'VERIFYING' });
+    beginDelivery(approved, store.getRepo(repoId)!, 'main', base, candidate, '验收报告 ' + candidate);
+    if (published) git(repo, 'merge', '--ff-only', 'candidate');
+    await recoverApplication();
+    await recoverApplication();
+    assert.equal(hasPendingDelivery(approved), false);
+    assert.equal(w.calls().length, 0);
+    assert.equal(git(repo, 'rev-parse', 'main'), published ? candidate : base);
+    if (published) assert.equal(done(id, repo).mergeCommit, candidate);
+    else assert.equal(paused(id).status, 'PAUSED_ATTENTION');
+  }
+});
+
+const passReview = JSON.stringify({ verdict: 'PASS', summary: '核验通过', blockers: [] });
+
+test('交付前返工上游时从最后有效检查点新建集成现场，不携带旧版下游文件', async () => {
+  const { repo, repoId } = repository();
+  const a = worker({ files: { 'a.txt': '第一版' } });
+  const b = worker({ files: { 'obsolete.txt': '旧内容' } });
+  const c = worker({ output: JSON.stringify({ verdict: 'REJECT', summary: '上游需要修订', blockers: [] }) });
+  const id = task(repoId);
+  await runApprovedTask(approve(id, [item(a, ['a.txt']), item(b, ['obsolete.txt', 'b.txt'], 2), item(c, [], 3)]));
+  const original = paused(id);
+  const [first, second] = store.listSubtasks(id);
+  const previous = git(repo, 'rev-parse', original.integrationBranch!);
+  a.set({ files: { 'a.txt': '第二版' } });
+  b.set({ files: { 'b.txt': '改版结果' } });
+  c.set({ output: passReview });
+  await dispatchSupervisorAction(id, { type: 'rework_subtask', subtaskId: first.id, instruction: '调整上游' });
+  await idle(id);
+  const result = done(id, repo);
+  const [redone, revised, checked] = store.listSubtasks(id);
+  assert.notEqual(result.integrationBranch, original.integrationBranch);
+  assert.equal(git(repo, 'rev-parse', original.integrationBranch!), previous);
+  assert.equal(git(repo, 'show', previous + ':obsolete.txt'), '旧内容');
+  assert.equal(redone.baseSha, second.baseSha);
+  assert.equal(git(repo, 'show', revised.baseSha + ':a.txt'), '第二版');
+  assert.equal(git(repo, 'ls-tree', '--name-only', 'main', '--', 'obsolete.txt'), '');
+  assert.equal(git(repo, 'show', 'main:b.txt'), '改版结果');
+  assert.equal(checked.checkedTree, git(repo, 'rev-parse', 'main^{tree}'));
+  assert.equal(c.calls().length, 2);
+});
+
+test('开发成功但只读审查拒绝时禁止发布，补充审查通过后才交付同一文件树', async () => {
+  const { repo, repoId, base } = repository('process.exit(0);');
+  const writer = worker({ files: { 'result.txt': '交付内容' } });
+  const reviewer = worker({ output: JSON.stringify({ verdict: 'REJECT', summary: '拒绝交付', blockers: ['缺少场景'] }) });
+  const id = task(repoId);
+  await runApprovedTask(approve(id, [item(writer, ['result.txt']), item(reviewer, [], 2)]));
+  const [, rejected] = store.listSubtasks(id);
+  assert.equal(rejected.verdict, 'REJECT', rejected.errorMessage ?? rejected.lastOutput);
+  assert.match(rejected.reviewSummary!, /缺少场景/);
+  paused(id);
+  assert.equal(git(repo, 'rev-parse', 'main'), base);
+  reviewer.set({ output: passReview });
+  resumeApprovedTask(id);
+  await idle(id);
+  assert.match(done(id, repo).summaryReport, /核验通过/);
+  const [, reviewed] = store.listSubtasks(id);
+  assert.equal(reviewed.checkedTree, git(repo, 'rev-parse', 'main^{tree}'));
+  assert.equal(reviewed.verdict, 'PASS');
+  assert.equal(writer.calls().length, 1);
+  assert.equal(reviewer.calls().length, 2);
+});
+
+test('同波验证未见开发产出时，按最终候选文件树重新验收', async () => {
+  const { repo, repoId } = repository('process.exit(0);');
+  const writer = worker({ files: { 'edited.txt': '新增' } });
+  const reviewer = worker({ output: passReview });
+  const id = task(repoId);
+  await runApprovedTask(approve(id, [
+    { ...item(writer, ['edited.txt']), requiredPaths: ['edited.txt'] },
+    { ...item(reviewer, []), kind: 'verify', acceptance: '检查最终文件内容' },
+  ]));
+  const completed = done(id, repo);
+  const [, result] = store.listSubtasks(id);
+  assert.equal(reviewer.calls().length, 2);
+  assert.equal(reviewer.calls()[1].head, completed.mergeCommit);
+  assert.equal(result.checkedTree, git(repo, 'rev-parse', 'main^{tree}'));
+});
+
+for (const row of [
+  { label: '开发无文件改动', work: {}, owned: ['a.txt'], required: [], reason: /没有实际文件变更/ },
+  { label: '开发遗漏必改文件', work: { files: { 'a.txt': '变更' } }, owned: ['a.txt', 'b.txt'], required: ['b.txt'], reason: /缺少要求变更/ },
+  { label: '只读节点写入', work: { files: { 'a.txt': '越界' }, output: passReview }, owned: [], required: [], reason: /工作树|工作区|文件|修改|变更/ },
+  { label: '只读节点写入忽略文件', work: { files: { 'ignored.tmp': '越界' }, output: passReview }, owned: [], required: [], reason: /工作区有未提交改动/ },
+  { label: '只读节点缺少结论', work: { output: '执行完毕' }, owned: [], required: [], reason: /UNKNOWN/ },
+]) {
+  test(row.label + '时阻止自动发布', async () => {
+    const { repo, repoId, base } = repository();
+    if (row.label === '只读节点写入忽略文件') writeFileSync(path.join(repo, '.git', 'info', 'exclude'), 'ignored.tmp\n');
+    const w = worker(row.work);
+    const id = task(repoId);
+    await runApprovedTask(approve(id, [{ ...item(w, row.owned), requiredPaths: row.required }]));
+    paused(id);
+    const [site] = store.listSubtasks(id);
+    assert.match(site.errorMessage!, row.reason);
+    assert.equal(git(repo, 'rev-parse', 'main'), base);
+    assert.ok(site.worktreePath && existsSync(site.worktreePath));
+  });
+}
+
+test('审批后清空仓库验收命令不会跳过已批准的验证', async () => {
+  const { repo, repoId, base } = repository('process.exit(1);');
+  const w = worker({ files: { 'result.txt': '交付内容' } });
+  const id = task(repoId);
+  const approved = approve(id, [item(w, ['result.txt'])]);
+  store.updateRepo(repoId, { verifyCommand: '' });
+  await runApprovedTask(approved);
+  assert.match(paused(id).summaryReport, /退出码 1/);
+  const stages = db.prepare('SELECT stage, evidence FROM delivery_evidence WHERE task_id = ? ORDER BY id').all(id);
+  assert.ok(stages.some((entry) => entry.stage === 'approval'));
+  assert.ok(stages.some((entry) => entry.stage === 'checkpoint'));
+  const command = JSON.parse(String(stages.find((entry) => entry.stage === 'command')?.evidence));
+  assert.equal(command.exitCode, 1);
+  assert.equal(command.verifyCommand, 'node verify.cjs');
+  const blocked = JSON.parse(String(stages.find((entry) => entry.stage === 'blocked')?.evidence));
+  assert.equal(git(repo, 'rev-parse', blocked.retained), command.candidateSha);
+  assert.equal(git(repo, 'rev-parse', 'main'), base);
+});
+
 function done(id: string, repo: string) {
   const record = store.getTask(id)!;
   assert.equal(record.status, 'DONE', record.summaryReport);
@@ -179,70 +360,68 @@ function paused(id: string) {
 
 test('识别历史分类摘要，普通失败详情中的数字和关键词不影响归类', () => {
   assert.equal(isQuotaOrRateLimitMessage('检测到额度耗尽，请手动转派其他 CLI'), true);
-  assert.equal(isQuotaOrRateLimitMessage('触发临时限流 (429/RPM)'), true);
+  const limited = classifyCliError('请求失败，HTTP 429');
+  assert.equal(limited.category, 'RATE_LIMITED');
+  assert.equal(isQuotaOrRateLimitMessage(limited.summary), true);
   assert.equal(isQuotaOrRateLimitMessage('任务执行返回非零退出码：第 429 行缺少 quota 字段'), false);
   assert.equal(isQuotaOrRateLimitMessage('任务执行返回非零退出码：断言文本“检测到额度耗尽”不符'), false);
   assert.equal(isQuotaOrRateLimitMessage(null), false);
 });
 
-for (const { label, error, summary } of [
-  { label: '额度耗尽', error: '本次请求的服务额度耗尽', summary: '检测到额度耗尽' },
-  { label: '临时限流', error: '请求失败，HTTP 429', summary: '触发临时限流 (429/RPM)' },
-]) {
-  test(label + '暂停后通过原执行现场和会话手动恢复', async () => {
-    const { repo, repoId, base } = repository();
-    const sessionId = 'quota-test-session';
-    const output = '中断前已写入部分成果';
-    const w = worker({ files: { 'partial.txt': output }, fail: error, sessionId, output }, 'agy');
-    const id = task(repoId);
-    const approved = approve(id, [item(w, ['partial.txt', 'finish.txt'])]);
-    await runApprovedTask(approved);
+test('额度耗尽暂停后通过原执行现场和会话手动恢复', async () => {
+  const summary = '检测到额度耗尽';
+  const { repo, repoId, base } = repository();
+  const sessionId = 'quota-test-session';
+  const output = '中断前已写入部分成果';
+  const w = worker({ files: { 'partial.txt': output }, fail: '本次请求的服务额度耗尽', sessionId, output }, 'agy');
+  const id = task(repoId);
+  const approved = approve(id, [item(w, ['partial.txt', 'finish.txt'])]);
+  await runApprovedTask(approved);
 
-    const suspended = store.getTask(id)!;
-    const [site] = store.listSubtasks(id);
-    assert.equal(suspended.status, 'PAUSED_QUOTA', suspended.summaryReport);
-    assert.equal(suspended.executionRunId, approved.executionRunId);
-    assert.equal(suspended.mergeCommit, null);
-    assert.ok(suspended.summaryReport.includes(summary));
-    assert.match(suspended.summaryReport, /非代码问题，额度恢复后点恢复执行即可，现场已保留/);
-    assert.equal(site.status, 'FAILED');
-    assert.equal(site.errorMessage, summary);
-    assert.equal(site.sessionId, sessionId);
-    assert.equal(site.lastOutput, output);
-    assert.ok(site.executionId);
-    assert.ok(site.worktreePath);
-    const [initial] = w.calls();
-    assert.equal(w.calls().length, 1);
-    assert.equal(path.resolve(site.worktreePath), path.resolve(initial.cwd));
-    assert.equal(site.branchName, initial.branch);
-    assert.equal(site.baseSha, base);
-    assert.equal(initial.head, base);
-    assert.equal(readFileSync(path.join(site.worktreePath, 'partial.txt'), 'utf8'), output);
+  const suspended = store.getTask(id)!;
+  const [site] = store.listSubtasks(id);
+  assert.equal(suspended.status, 'PAUSED_QUOTA', suspended.summaryReport);
+  assert.equal(suspended.executionRunId, approved.executionRunId);
+  assert.equal(suspended.mergeCommit, null);
+  assert.ok(suspended.summaryReport.includes(summary));
+  assert.match(suspended.summaryReport, /非代码问题，额度恢复后点恢复执行即可，现场已保留/);
+  assert.equal(site.status, 'FAILED');
+  assert.equal(site.errorMessage, summary);
+  assert.equal(site.sessionId, sessionId);
+  assert.equal(site.lastOutput, output);
+  assert.ok(site.executionId);
+  assert.ok(site.worktreePath);
+  const [initial] = w.calls();
+  assert.equal(w.calls().length, 1);
+  assert.equal(path.resolve(site.worktreePath), path.resolve(initial.cwd));
+  assert.equal(site.branchName, initial.branch);
+  assert.equal(site.baseSha, base);
+  assert.equal(initial.head, base);
+  assert.equal(readFileSync(path.join(site.worktreePath, 'partial.txt'), 'utf8'), output);
 
-    w.set({ files: { 'finish.txt': '恢复后的成果' } });
-    resumeApprovedTask(id);
-    await idle(id);
+  w.set({ files: { 'finish.txt': '恢复后的成果' } });
+  resumeApprovedTask(id);
+  await idle(id);
 
-    const result = done(id, repo);
-    const [completed] = store.listSubtasks(id);
-    assert.equal(result.executionRunId, suspended.executionRunId);
-    assert.equal(result.integrationBranch, suspended.integrationBranch);
-    assert.equal(completed.status, 'DONE');
-    assert.equal(completed.executionId, site.executionId);
-    assert.equal(completed.baseSha, base);
-    assert.equal(completed.sessionId, sessionId);
-    const [, resumed] = w.calls();
-    assert.equal(w.calls().length, 2);
-    assert.equal(resumed.cwd, initial.cwd);
-    assert.equal(resumed.branch, initial.branch);
-    assert.equal(resumed.head, base);
-    const sessionFlag = resumed.args.indexOf('--conversation');
-    assert.ok(sessionFlag >= 0);
-    assert.equal(resumed.args[sessionFlag + 1], sessionId);
-    assert.equal(git(repo, 'show', 'main:partial.txt'), output);
-    assert.equal(git(repo, 'show', 'main:finish.txt'), '恢复后的成果');
-  });
-}
+  const result = done(id, repo);
+  const [completed] = store.listSubtasks(id);
+  assert.equal(result.executionRunId, suspended.executionRunId);
+  assert.equal(result.integrationBranch, suspended.integrationBranch);
+  assert.equal(completed.status, 'DONE');
+  assert.equal(completed.executionId, site.executionId);
+  assert.equal(completed.baseSha, base);
+  assert.equal(completed.sessionId, sessionId);
+  const [, resumed] = w.calls();
+  assert.equal(w.calls().length, 2);
+  assert.equal(resumed.cwd, initial.cwd);
+  assert.equal(resumed.branch, initial.branch);
+  assert.equal(resumed.head, base);
+  const sessionFlag = resumed.args.indexOf('--conversation');
+  assert.ok(sessionFlag >= 0);
+  assert.equal(resumed.args[sessionFlag + 1], sessionId);
+  assert.equal(git(repo, 'show', 'main:partial.txt'), output);
+  assert.equal(git(repo, 'show', 'main:finish.txt'), '恢复后的成果');
+});
 
 test('同波额度耗尽和编译失败进入人工处理并列出两项原因', async () => {
   const { repo, repoId, base } = repository();
@@ -542,6 +721,7 @@ test('已集成子任务在本轮返工时新建现场，完成后再次返工�
   const nextCalls = next.calls().length;
 
   first.set({ files: { 'first.txt': '重开版' } });
+  next.set({ files: { 'next.txt': '第二波复核' } });
   await dispatchSupervisorAction(id, { type: 'rework_subtask', subtaskId: prior.id, instruction: '从已验收版本继续' });
   await idle(id);
   const reopened = done(id, repo);
@@ -551,10 +731,13 @@ test('已集成子任务在本轮返工时新建现场，完成后再次返工�
   assert.equal(latest.baseSha, finished.mergeCommit);
   assert.notEqual(latest.executionId, redone.executionId);
   assert.notEqual(first.calls()[2].cwd, first.calls()[1].cwd);
-  assert.equal(next.calls().length, nextCalls);
-  assert.equal(other.reviewedSha, retained.reviewedSha);
+  assert.equal(next.calls().length, nextCalls + 1);
+  assert.notEqual(other.executionId, retained.executionId);
+  assert.notEqual(other.reviewedSha, retained.reviewedSha);
+  assert.equal(git(repo, 'show', other.baseSha + ':first.txt'), '重开版');
+  assert.equal(git(repo, 'show', retained.baseSha + ':first.txt'), '改版');
   assert.equal(git(repo, 'show', 'main:first.txt'), '重开版');
-  assert.equal(git(repo, 'show', 'main:next.txt'), '第二波');
+  assert.equal(git(repo, 'show', 'main:next.txt'), '第二波复核');
 });
 
 test('子任务冲突先拒绝越界解决，再按目标父提交复核成功的解决内容', async () => {
@@ -571,7 +754,15 @@ test('子任务冲突先拒绝越界解决，再按目标父提交复核成功�
   assert.equal(blocked.conflictInfo?.sourceBranch, source.branchName);
   const targetParent = git(repo, 'rev-parse', blocked.integrationBranch!);
   assert.equal(git(repo, 'show', targetParent + ':first-only.txt'), '目标已有');
-  await assert.rejects(resolveConflictWithCli(id, resolver.id), /illegal\.txt/);
+  const release = await requestWorkerSlot(resolver.id, () => 1).ready;
+  const rejected = assert.rejects(resolveConflictWithCli(id, resolver.id), /illegal\.txt/);
+  try {
+    await until(() => store.listLogs(id).some((entry) => entry.message.includes('解冲突已排队')) || !hasActiveExecution(id), '解冲突等待名额');
+    assert.equal(resolver.calls().length, 0);
+  } finally {
+    release();
+  }
+  await rejected;
   assert.equal(git(repo, 'rev-parse', 'main'), base);
   assert.equal(git(repo, 'rev-parse', blocked.integrationBranch!), targetParent);
   assert.equal(store.getSubtask(source.id)!.reviewedSha, source.reviewedSha);
@@ -642,7 +833,7 @@ fs.writeFileSync(${JSON.stringify(verified)}, execFileSync('git', ['rev-parse', 
   assert.equal(git(repo, 'show', 'main:common.txt'), '已协调');
 });
 
-for (const scenario of ['生成未跟踪产物', '改写跟踪文件', '暂存跟踪文件', '生成产物后校验失败']) {
+for (const scenario of ['改写跟踪文件', '暂存跟踪文件', '生成产物后校验失败']) {
   test('最终验收：' + scenario, async () => {
     const trace = mkdtempSync(path.join(root, 'verify-'));
     const callsFile = path.join(trace, 'calls.jsonl');
@@ -682,23 +873,10 @@ switch (${JSON.stringify(scenario)}) {
       assert.equal(existsSync(cwd), false);
       assert.equal(registered(cwd), false);
     }
-    function assertPublished(call: ReturnType<typeof calls>[number]) {
-      assert.equal(done(id, repo).mergeCommit, call.sha);
-      assert.equal(git(repo, 'show', 'main:release.txt'), '已审查交付');
-      assert.equal(git(repo, 'ls-tree', '--name-only', 'main', '--', 'verify.tmp'), '');
-      assert.equal(existsSync(path.join(repo, 'verify.tmp')), false);
-      assertCleaned(call.cwd);
-    }
-
     await runApprovedTask(approve(id, [item(w, ['release.txt'])]));
     const firstCalls = calls();
     assert.equal(firstCalls.length, 1);
     const [first] = firstCalls;
-    if (scenario === '生成未跟踪产物') {
-      assertPublished(first);
-      return;
-    }
-
     const result = paused(id);
     assert.equal(git(repo, 'rev-parse', 'main'), base);
     if (scenario === '生成产物后校验失败') {
@@ -710,7 +888,12 @@ switch (${JSON.stringify(scenario)}) {
       const allCalls = calls();
       assert.equal(allCalls.length, 2);
       assert.notEqual(allCalls[1].cwd, first.cwd);
-      assertPublished(allCalls[1]);
+      const published = allCalls[1];
+      assert.equal(done(id, repo).mergeCommit, published.sha);
+      assert.equal(git(repo, 'show', 'main:release.txt'), '已审查交付');
+      assert.equal(git(repo, 'ls-tree', '--name-only', 'main', '--', 'verify.tmp'), '');
+      assert.equal(existsSync(path.join(repo, 'verify.tmp')), false);
+      assertCleaned(published.cwd);
       assert.equal(w.calls().length, 1);
     } else {
       assert.match(result.summaryReport, scenario === '改写跟踪文件' ? /工作区的跟踪内容/ : /暂存区的跟踪内容/);

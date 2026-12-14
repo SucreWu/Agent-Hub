@@ -1,9 +1,11 @@
 import { db, store } from './db.js';
+import { recoverDeliveries } from './deliveryJournal.js';
 import { recoverSupervisorChat } from './orchestrator.js';
 import { withChatSavepoints } from './standaloneChat/service.js';
 import { standaloneChatStore } from './standaloneChat/store.js';
 
-export function recoverApplication(): void {
+export async function recoverApplication(): Promise<void> {
+  await recoverDeliveries();
   db.exec('BEGIN IMMEDIATE');
   let recovered: number;
   try {

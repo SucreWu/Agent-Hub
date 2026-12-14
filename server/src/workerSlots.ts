@@ -2,6 +2,7 @@ type ReleaseSlot = () => void;
 type ReadCapacity = () => number | undefined;
 
 interface Waiter {
+  readCapacity: ReadCapacity;
   resolve: (release: ReleaseSlot) => void;
   reject: (error: unknown) => void;
 }
@@ -9,37 +10,36 @@ interface Waiter {
 interface WorkerQueue {
   active: number;
   waiters: Set<Waiter>;
-  readCapacity: ReadCapacity;
 }
 
 const workers = new Map<string, WorkerQueue>();
 
 function dispatch(workerId: string, queue: WorkerQueue): void {
-  if (queue.waiters.size) {
+  // 不复用首个调用方的校验逻辑，避免聊天占用名额时屏蔽任务对工人停用或鉴权过期的检查。
+  for (const waiter of queue.waiters) {
     let capacity = 1;
     try {
-      const configured = queue.readCapacity();
+      const configured = waiter.readCapacity();
       if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
         capacity = configured;
       }
     } catch (error) {
-      for (const waiter of queue.waiters) waiter.reject(error);
-      queue.waiters.clear();
+      queue.waiters.delete(waiter);
+      waiter.reject(error);
+      continue;
     }
 
     // Set 按加入顺序遍历，先登记占用再唤醒，确保新申请不能抢走交接中的名额。
-    for (const waiter of queue.waiters) {
-      if (queue.active >= capacity) break;
-      queue.waiters.delete(waiter);
-      queue.active++;
-      let released = false;
-      waiter.resolve(() => {
-        if (released) return;
-        released = true;
-        queue.active--;
-        dispatch(workerId, queue);
-      });
-    }
+    if (queue.active >= capacity) break;
+    queue.waiters.delete(waiter);
+    queue.active++;
+    let released = false;
+    waiter.resolve(() => {
+      if (released) return;
+      released = true;
+      queue.active--;
+      dispatch(workerId, queue);
+    });
   }
   if (queue.active === 0 && queue.waiters.size === 0) workers.delete(workerId);
 }
@@ -54,12 +54,12 @@ export function notifyWorkerChanged(workerId: string): void {
 export function requestWorkerSlot(workerId: string, readCapacity: ReadCapacity) {
   let queue = workers.get(workerId);
   if (!queue) {
-    queue = { active: 0, waiters: new Set(), readCapacity };
+    queue = { active: 0, waiters: new Set() };
     workers.set(workerId, queue);
   }
   const current = queue;
   let waiter!: Waiter;
-  const ready = new Promise<ReleaseSlot>((resolve, reject) => { waiter = { resolve, reject }; });
+  const ready = new Promise<ReleaseSlot>((resolve, reject) => { waiter = { readCapacity, resolve, reject }; });
   current.waiters.add(waiter);
   dispatch(workerId, current);
   return {

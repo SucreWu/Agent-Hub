@@ -99,6 +99,17 @@ const expectedResult = { docId, path, lastPushedDigest: digest(exportMarkdown(la
 const expectedUpdate = { id: docId, dataType: 'markdown', data: latest };
 const isConflict = (error: unknown) => error instanceof SiyuanError && error.statusCode === 409;
 
+test('暂停报告同步为执行状态，历史完成记录标注缺少新版证据', async (t) => {
+  const pending = await setup(t, previous);
+  await pending.push({ ...task, status: 'PAUSED_ATTENTION', summaryReport: '审查未通过（REJECT）' });
+  const blocked = (pending.updates[0] as { data: string }).data;
+  assert.match(blocked, /执行状态（PAUSED_ATTENTION）[\s\S]*REJECT/);
+  assert.doesNotMatch(blocked, /## 验收报告/);
+  const legacy = await setup(t, previous);
+  await legacy.push({ ...task, approvalSnapshot: null });
+  assert.match((legacy.updates[0] as { data: string }).data, /历史交付[\s\S]*缺少新版验收证据[\s\S]*最新验收报告/);
+});
+
 test('待确认正文仍为旧版本时向预留文档写入一次完整的最新正文', async (t) => {
   const remote = await setup(t, previous);
   assert.deepEqual(await remote.push(), expectedResult);

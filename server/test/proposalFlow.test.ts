@@ -18,6 +18,7 @@ const originalTrees = process.env.AGENT_HUB_WORKTREES_DIR;
 process.env.AGENT_HUB_DATA_DIR = root;
 process.env.AGENT_HUB_WORKTREES_DIR = worktrees;
 const { store, db } = await import('../src/db.js');
+const { offerAction, captureActionScope, actionCard } = await import('../src/supervisorActions.js');
 const { createRoundIntegration, createRoundWorktree } = await import('../src/git.js');
 
 const fakeFile = path.join(root, 'cli.cjs');
@@ -50,6 +51,7 @@ const fakeCli = [
   "  process.stdout.write('已生成验收文件'); process.exit(0);",
   "}",
   "const plan = JSON.parse(fs.readFileSync(config, 'utf8'));",
+  "if (plan.write) fs.writeFileSync('unexpected.txt', '意外写入', 'utf8');",
   "function finish() { process.stdout.write(JSON.stringify({ result: plan.markdown }) + '\\n'); }",
   "if (plan.hold) {",
   `  const deadline = Date.now() + ${gitWaitMs * 2};`,
@@ -151,14 +153,14 @@ function cliMarkdown(title: string) {
   return proposal(title).proposalMarkdown + '\n```json\n' + JSON.stringify({ subtasks: [item(title)] }) + '\n```';
 }
 
-function cliConfig(markdown: string, hold = false) {
+function cliConfig(markdown: string, hold = false, write = false) {
   rmSync(releaseFile, { force: true });
-  writeFileSync(plannerFile, JSON.stringify({ markdown, hold }), 'utf8');
+  writeFileSync(plannerFile, JSON.stringify({ markdown, hold, write }), 'utf8');
 }
 
 function calls(mode: string, includedText = '') {
   return readFileSync(traceFile, 'utf8').split('\n').filter(Boolean)
-    .map((line) => JSON.parse(line) as { mode: string; prompt: string })
+    .map((line) => JSON.parse(line) as { mode: string; prompt: string; cwd: string })
     .filter((entry) => entry.mode === mode && entry.prompt.includes(includedText));
 }
 
@@ -178,7 +180,7 @@ function route(id: string, endpoint: string) {
 }
 
 async function submit(id: string, title: string) {
-  const response = await api(route(id, 'proposal'), 'POST', proposal(title));
+  const response = await api(route(id, 'proposal'), 'POST', { ...proposal(title), proposalVersion: store.getTask(id)!.proposalVersion });
   assert.equal(response.status, 200, JSON.stringify(response.data));
   assert.equal(response.data.task.proposalMarkdown, proposal(title).proposalMarkdown);
   assert.equal(response.data.subtasks.length, 1);
@@ -206,33 +208,88 @@ function startPlan(id: string) {
 }
 
 function castVote(id: string, action: string, version?: unknown, comment = '审批意见') {
-  return api(route(id, action), 'POST', { proposalVersion: version, comment });
+  return api(route(id, action), 'POST', { proposalVersion: version, comment, allowUnverified: true });
 }
 
 function chat(id: string, content: string) {
   return store.appendMessage(id, { role: 'assistant', mode: 'diagnose', workerId: worker, subtaskId: null, content });
 }
 
+function offerProposal(id: string, title: string) {
+  const action = { type: 'update_proposal' as const, ...proposal(title) };
+  const message = chat(id, '建议更新方案\n```hub-action\n' + JSON.stringify(action) + '\n```');
+  offerAction(message, captureActionScope(id)!, action);
+  return { ...action, ...actionCard(message) };
+}
+
+test('方案快照阻止未确认的免验证合入、待审附件增删及同长度内容替换', async () => {
+  const id = newTask();
+  const upload = { filename: '需求.txt', mimeType: 'text/plain', contentBase64: Buffer.from('首版').toString('base64') };
+  assert.equal((await api(route(id, 'attachments'), 'POST', upload)).status, 201);
+  const file = store.listAttachments(id)[0];
+  const version = await submit(id, '带附件方案');
+  assert.equal(store.getTask(id)?.approvalSnapshot?.attachmentCount, 1);
+  const denied = await api(route(id, 'approve'), 'POST', { proposalVersion: version });
+  assert.equal(denied.status, 409);
+  assert.match(denied.data.error, /验收命令/);
+  assert.equal((await api(route(id, 'attachments'), 'POST', upload)).status, 409);
+  assert.equal((await api('attachments/' + file.id, 'DELETE')).status, 409);
+  assert.equal(readFileSync(file.filePath, 'utf8'), '首版');
+  writeFileSync(file.filePath, '新版');
+  const changed = await castVote(id, 'approve', version);
+  assert.equal(changed.status, 409);
+  assert.match(changed.data.error, /附件/);
+  assert.equal(phase(id), 'PENDING_APPROVAL');
+  assert.equal(store.getTask(id)?.executionRunId, null);
+});
+
+test('方案校验角色、必改文件及交集，验证节点禁止免命令批准', async () => {
+  const id = newTask();
+  for (const patch of [
+    { kind: 'implement', ownedPaths: [] }, { kind: 'review' }, { kind: 'other' },
+    { requiredPaths: ['web/index.html'] }, { requiredPaths: ['server/src/**'] }, { acceptance: ' ' },
+  ]) {
+    const result = await api(route(id, 'proposal'), 'POST', { ...proposal('错误方案'), subtasks: [{ ...item('任务'), ...patch }] });
+    assert.equal(result.status, 400, JSON.stringify(patch));
+  }
+  const result = await api(route(id, 'proposal'), 'POST', { ...proposal('验收方案'), subtasks: [
+    { ...item('后端'), kind: 'implement', requiredPaths: ['server/src/required.ts'] },
+    { ...item('兼容'), ownedPaths: ['server/src/required.ts'] },
+    { ...item('验证'), wave: 2, kind: 'verify', ownedPaths: [] },
+  ] });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.task.approvalSnapshot.overlaps.length, 1);
+  const denied = await castVote(id, 'approve', result.data.task.proposalVersion);
+  assert.equal(denied.status, 409);
+  assert.match(denied.data.error, /验证节点/);
+});
+
 test('手工发布逐项校验，历史监工动作可读，新动作从聊天消息发布完整清单', async () => {
   const id = newTask();
   const version = await submit(id, '手工发布');
   const old = state(id);
   for (const patch of [{ proposalMarkdown: '' }, { subtasks: [] }, { subtasks: [item('有效项'), { ...item('坏项'), wave: 0 }] }]) {
-    assert.equal((await api(route(id, 'proposal'), 'POST', { ...proposal('错误方案'), ...patch })).status, 400);
+    assert.equal((await api(route(id, 'proposal'), 'POST', { ...proposal('错误方案'), ...patch, proposalVersion: version })).status, 400);
     assert.deepEqual(state(id), old);
   }
 
   const legacy = { type: 'update_proposal', proposalMarkdown: '历史正文' };
-  const action = { type: 'update_proposal', ...proposal('完整监工方案') };
-  for (const input of [legacy, action]) chat(id, '建议更新方案\n```hub-action\n' + JSON.stringify(input) + '\n```');
+  chat(id, '建议更新方案\n```hub-action\n' + JSON.stringify(legacy) + '\n```');
+  const action = offerProposal(id, '完整监工方案');
+  const stale = offerProposal(id, '并发旧建议');
   const messages = await api(route(id, 'messages'), 'GET');
   assert.equal(messages.status, 200);
-  assert.deepEqual(messages.data.map((message: { action: unknown }) => message.action), [legacy, action]);
+  assert.deepEqual(messages.data.map((message: { action: unknown }) => message.action), [legacy, action, stale]);
   const rejected = await api(route(id, 'actions'), 'POST', messages.data[0].action);
-  assert.equal(rejected.status, 400);
-  assert.match(rejected.data.error, /清单|子任务/);
+  assert.equal(rejected.status, 409);
+  assert.match(rejected.data.error, /凭据/);
   assert.deepEqual(state(id), old);
   assert.equal((await api(route(id, 'actions'), 'POST', messages.data[1].action)).status, 200);
+  assert.equal((await api(route(id, 'actions'), 'POST', action)).data.receipt.status, 'applied');
+  assert.equal((await api(route(id, 'actions'), 'POST', { ...action, proposalMarkdown: '篡改卡片' })).status, 409);
+  assert.equal((await api(route(id, 'actions'), 'POST', stale)).status, 409);
+  assert.equal((await api(route(id, 'proposal'), 'POST', proposal('遗漏版本'))).status, 409);
+  assert.equal((await api(route(id, 'proposal'), 'POST', { ...proposal('旧版本'), proposalVersion: version })).status, 409);
   const latest = state(id);
   assert.equal(latest.task.proposalVersion, version + 1);
   assert.equal(latest.task.status, 'PENDING_APPROVAL');
@@ -373,6 +430,113 @@ test('验收已启动后清单变为混版，成功的校验命令仍不能合�
   }
 });
 
+test('规划使用指定分支的独立工作树，目标移动后拒绝旧审批', async () => {
+  const dir = path.join(root, 'plan-target');
+  const targetRepo = createRepo(dir);
+  const local = (...args: string[]) => git('-C', dir, ...args);
+  local('switch', '-c', 'requested');
+  writeFileSync(path.join(dir, 'only-target.txt'), '指定分支内容', 'utf8');
+  local('add', 'only-target.txt');
+  local('commit', '-m', '仅存在于目标分支');
+  const targetSha = local('rev-parse', 'HEAD');
+  local('switch', 'main');
+  writeFileSync(path.join(dir, 'local.txt'), '未提交的主工作区内容', 'utf8');
+  const title = '核对指定分支';
+  const { id } = store.createTask({ repoId: targetRepo, targetBranch: 'requested', title, requirement: '只看目标分支', architectDriver: 'manual' });
+  cliConfig(cliMarkdown(title), true);
+  assert.equal((await startPlan(id)).status, 200);
+  let cwd = '';
+  try {
+    const call = await until(() => calls('planner', title)[0], '规划器已启动');
+    cwd = call.cwd;
+    assert.notEqual(cwd, dir);
+    assert.equal(git('-C', cwd, 'rev-parse', 'HEAD'), targetSha);
+    assert.equal(readFileSync(path.join(cwd, 'only-target.txt'), 'utf8'), '指定分支内容');
+    assert.equal(existsSync(path.join(cwd, 'local.txt')), false);
+  } finally {
+    writeFileSync(releaseFile, '', 'utf8');
+  }
+  await until(() => phase(id) !== 'PLANNING', '方案发布完毕');
+  const published = store.getTask(id)!;
+  assert.equal(published.status, 'PENDING_APPROVAL');
+  assert.equal(published.approvalSnapshot?.targetSha, targetSha);
+  assert.equal(existsSync(cwd), false);
+  assert.equal(local('branch', '--show-current'), 'main');
+  assert.equal(readFileSync(path.join(dir, 'local.txt'), 'utf8'), '未提交的主工作区内容');
+  local('commit', '--allow-empty', '-m', '更新目标');
+  local('branch', '-f', 'requested', 'HEAD');
+  const rejected = await api(route(id, 'approve'), 'POST', { proposalVersion: published.proposalVersion, allowUnverified: true });
+  assert.equal(rejected.status, 409, JSON.stringify(rejected.data));
+  assert.match(rejected.data.error, /目标提交|目标分支/);
+  assert.equal(phase(id), 'PENDING_APPROVAL');
+  assert.equal(store.getTask(id)?.executionRunId, null);
+});
+
+test('规划器违规写入时阻止发布并保留独立现场，主工作区不受影响', async () => {
+  const dir = path.join(root, 'dirty-plan');
+  const targetRepo = createRepo(dir);
+  const title = '规划器只读检查';
+  const { id } = store.createTask({ repoId: targetRepo, title, requirement: '隔离违规写入', architectDriver: 'manual' });
+  cliConfig(cliMarkdown(title), false, true);
+  assert.equal((await startPlan(id)).status, 200);
+  await until(() => store.listLogs(id).some((row) => row.level === 'error' && row.message.includes('只读检查')), '工作树检查失败');
+  const { cwd } = calls('planner', title)[0];
+  assert.equal(phase(id), 'NEW');
+  assert.equal(store.getTask(id)?.proposalVersion, 0);
+  assert.equal(existsSync(path.join(dir, 'unexpected.txt')), false);
+  assert.equal(readFileSync(path.join(cwd, 'unexpected.txt'), 'utf8'), '意外写入');
+  assert.equal(git('-C', dir, 'status', '--porcelain'), '');
+});
+
+test('规划期间目标分支发生变化，旧提交上的规划不得发布', async () => {
+  const dir = path.join(root, 'moving-plan');
+  const targetRepo = createRepo(dir);
+  const title = '变更前的规划';
+  const { id } = store.createTask({ repoId: targetRepo, title, requirement: '核对分支', architectDriver: 'manual' });
+  cliConfig(cliMarkdown(title), true);
+  assert.equal((await startPlan(id)).status, 200);
+  try {
+    await until(() => trace('planner', title) === 1, '规划中等待目标移动');
+    git('-C', dir, 'commit', '--allow-empty', '-m', '规划期间推进目标');
+  } finally {
+    writeFileSync(releaseFile, '', 'utf8');
+  }
+  await until(() => phase(id) !== 'PLANNING', '过期规划已退场');
+  assert.equal(phase(id), 'NEW');
+  assert.equal(store.getTask(id)?.proposalVersion, 0);
+  assert.ok(store.listLogs(id).some((row) => row.message.includes('目标提交已变化')));
+});
+
+test('Git 目标分支不存在时禁止使用当前分支规划', async () => {
+  const title = '无效目标规划';
+  const { id } = store.createTask({ repoId, title, targetBranch: 'unknown', requirement: '指定分支', architectDriver: 'manual' });
+  cliConfig(cliMarkdown(title));
+  assert.equal((await startPlan(id)).status, 200);
+  await until(() => store.listLogs(id).some((row) => row.level === 'error' && row.message.includes('unknown')), '目标分支缺失');
+  assert.equal(phase(id), 'NEW');
+  assert.equal(trace('planner', title), 0);
+});
+
+test('同一规划工人限额一时跨任务排队，前一任务结束后释放名额', async () => {
+  const jobs = ['第一个规划', '第二个规划'].map((title) =>
+    store.createTask({ repoId, title, requirement: '共享实例', architectDriver: 'manual' }));
+  cliConfig(cliMarkdown('共享实例规划'), true);
+  assert.equal((await startPlan(jobs[0].id)).status, 200);
+  try {
+    await until(() => trace('planner', jobs[0].title) === 1, '前一规划已启动');
+    assert.equal((await startPlan(jobs[1].id)).status, 200);
+    assert.ok(store.listLogs(jobs[1].id).some((row) => row.message.includes('规划已排队')));
+    assert.equal(trace('planner', jobs[1].title), 0);
+  } finally {
+    writeFileSync(releaseFile, '', 'utf8');
+  }
+  await until(() => jobs.every(({ id }) => phase(id) !== 'PLANNING'), '规划结束');
+  for (const { id, title } of jobs) {
+    assert.equal(phase(id), 'PENDING_APPROVAL');
+    assert.equal(trace('planner', title), 1);
+  }
+});
+
 test('无效 CLI 输出保留原版本、清单、意见及可恢复状态', async () => {
   const initial = newTask();
   const initialState = state(initial);
@@ -480,15 +644,17 @@ for (const operation of ['手工发布', '监工发布', '规划发布', '重置
     }
     if (includeDirty) writeFileSync(path.join(trees[1].worktreePath, '未提交.txt'), '原始内容', 'utf8');
     store.upsertSupervisorCliSession(id, worker, null, '任务会话');
-    const history = chat(id, '需要保留的任务级上下文');
+    chat(id, '需要保留的任务级上下文');
     store.updateTask(id, { status: 'PAUSED_ATTENTION' });
+    const suggestion = operation === '监工发布' ? offerProposal(id, operation) : undefined;
+    const history = store.listMessages(id);
 
     switch (operation) {
       case '手工发布':
         await submit(id, operation);
         break;
       case '监工发布':
-        assert.equal((await api(route(id, 'actions'), 'POST', { type: 'update_proposal', ...proposal(operation) })).status, 200);
+        assert.equal((await api(route(id, 'actions'), 'POST', suggestion)).status, 200);
         break;
       case '规划发布':
         cliConfig(cliMarkdown(operation));
@@ -522,7 +688,7 @@ for (const operation of ['手工发布', '监工发布', '规划发布', '重置
     assert.equal(current.task.approvedProposalVersion, null);
     assert.equal(current.task.integrationBranch, null);
     assert.equal(store.getSupervisorCliSession(id, worker, null), '任务会话');
-    assert.deepEqual(store.listMessages(id).map((row) => row.id), [history.id]);
+    assert.deepEqual(store.listMessages(id), history);
     if (operation === '重置') {
       assert.equal(current.task.status, 'NEW');
       assert.equal(current.task.proposalMarkdown, '');

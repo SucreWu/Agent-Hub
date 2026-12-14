@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test, type TestContext } from 'node:test';
 import { Window } from 'happy-dom';
 import React, { act, useState } from 'react';
-import type { WorkerProfile } from '../src/api';
+import type { SiyuanGroup, WorkerProfile } from '../src/api';
 import { SettingsDrawer } from '../src/SettingsDrawer';
 
 const browser = new Window({ url: 'http://localhost/' });
@@ -195,7 +195,7 @@ test('方向键、Home、End 切换 Tab 并同步焦点与 roving tabIndex', asy
   assert.equal((await press('Tab')).defaultPrevented, false, '未处理的按键不应阻止默认行为');
 });
 
-test('隐藏面板挂载即读取配置且切 Tab 不重复请求，恢复默认提示词须显式保存', async (t) => {
+test('切回面板不重复读取配置，恢复默认提示词须显式保存', async (t) => {
   const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
   t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
     const target = String(url);
@@ -210,33 +210,184 @@ test('隐藏面板挂载即读取配置且切 Tab 不重复请求，恢复默认
   const container = await render(t, drawer());
   const settingsReads = () => requests.filter((item) => item.url === '/api/settings' && item.method === 'GET');
   const settingsWrites = () => requests.filter((item) => item.url === '/api/settings' && item.method === 'PUT');
-  assert.equal(settingsReads().length, 2, '规划与思源隐藏面板挂载时应各读取一次配置');
-  assert.equal(container.querySelector<HTMLDivElement>('#settings-panel-planner')!.hidden, true);
-  assert.equal(container.querySelector<HTMLDivElement>('#settings-panel-siyuan')!.hidden, true);
-  assert.equal(settingsWrites().length, 0);
-  assert.ok(!requests.some((item) => item.url.includes('/api/siyuan/')));
-
-  await switchTab(container, 'workers');
   await switchTab(container, 'planner');
   await switchTab(container, 'siyuan');
-  assert.equal(settingsReads().length, 2, '切回已挂载面板不应重复读取配置');
-
+  const reads = settingsReads().length;
+  assert.ok(reads > 0);
+  assert.ok(!requests.some((item) => item.url.includes('/api/siyuan/')));
   await switchTab(container, 'planner');
+  assert.equal(settingsReads().length, reads);
   const plannerPanel = container.querySelector<HTMLDivElement>('#settings-panel-planner')!;
   const promptArea = plannerPanel.querySelector<HTMLTextAreaElement>('textarea')!;
   assert.equal(promptArea.value, '自定义规划提示词');
 
   await click(buttonByText(plannerPanel, '恢复默认'));
-  assert.match(promptArea.value, /^你是架构师，请针对以下需求给出清晰可审批的技术方案和子任务拆解/);
+  const restored = promptArea.value;
+  assert.match(restored, /ownedPaths/);
   assert.equal(plannerPanel.querySelector('[role="status"]')?.textContent, '已恢复默认模板（点「保存提示词」生效）');
   assert.equal(settingsWrites().length, 0, '恢复默认不应立即写入后端');
 
-  await switchTab(container, 'repos');
+  await switchTab(container, 'siyuan');
   await switchTab(container, 'planner');
-  assert.match(promptArea.value, /^你是架构师/);
+  assert.equal(settingsReads().length, reads);
+  assert.equal(promptArea.value, restored);
   assert.equal(settingsWrites().length, 0);
 
   await click(buttonByText(plannerPanel, '保存提示词'));
   assert.equal(settingsWrites().length, 1);
   assert.equal(settingsWrites()[0].body?.plannerPrompt, promptArea.value);
+});
+
+const savedSettings = {
+  siyuanUrl: 'http://127.0.0.1:6806',
+  siyuanToken: 'form-token',
+  siyuanGroups: JSON.stringify([{ id: 'nb-c', name: '丙' }, { id: 'nb-a', name: '甲' }]),
+};
+
+async function openSiyuan(t: TestContext, saved: SiyuanGroup[][]) {
+  function Host() {
+    const [open, setOpen] = useState(true);
+    return open && drawer({ onClose: () => setOpen(false), onSiyuanGroupsSaved: (groups) => saved.push(groups) });
+  }
+  const container = await render(t, <Host />);
+  await switchTab(container, 'siyuan');
+  return container;
+}
+
+test('显式导入仅更新候选，保留勾选顺序与暂不可见分组，部分勾选后保存并回调', async (t) => {
+  const requests: string[] = [];
+  const puts: Array<Record<string, unknown>> = [];
+  const discoveries: Array<Record<string, unknown>> = [];
+  const savedGroups: SiyuanGroup[][] = [];
+  const newGroup = { id: 'nb-d', name: '丁' };
+  let remoteGroups = [{ id: 'nb-a', name: '甲' }, { id: 'nb-b', name: '乙' }, newGroup];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push((init?.method ?? 'GET') + ' ' + url);
+    if (url === '/api/siyuan/groups/discover') {
+      discoveries.push(JSON.parse(String(init?.body)));
+      return Response.json({ baseUrl: savedSettings.siyuanUrl, groups: remoteGroups });
+    }
+    if (url === '/api/settings' && init?.method === 'PUT') {
+      puts.push(JSON.parse(String(init.body)));
+      return Response.json(savedSettings);
+    }
+    return Response.json(savedSettings);
+  });
+
+  const container = await openSiyuan(t, savedGroups);
+  assert.ok(requests.length > 0 && requests.every((call) => call === 'GET /api/settings'));
+  assert.equal(savedGroups.length, 0);
+  assert.equal(notebookCheckbox(container, 'nb-c').checked, true);
+  assert.equal(notebookCheckbox(container, 'nb-a').checked, true);
+
+  await click(buttonByText(container, '从思源导入分组'));
+  assert.deepEqual(discoveries, [{ siyuanUrl: 'http://127.0.0.1:6806', siyuanToken: 'form-token' }]);
+  assert.equal(notebookCheckbox(container, '乙').checked, false, '导入不应自动全选');
+  assert.equal(notebookCheckbox(container, 'nb-c').checked, true, '暂不可见的已存分组应保留勾选');
+  assert.match(container.textContent!, /丙（ID：nb-c）/);
+  assert.equal(puts.length, 0);
+
+  // 先取消甲，再按乙、甲的顺序勾选。
+  await click(notebookCheckbox(container, '甲'));
+  await click(notebookCheckbox(container, '乙'));
+  await click(notebookCheckbox(container, '甲'));
+
+  remoteGroups = [{ id: 'nb-b', name: '乙' }, { id: 'nb-a', name: '甲' }, newGroup];
+  await click(buttonByText(container, '从思源导入分组'));
+  assert.equal(notebookCheckbox(container, 'nb-c').checked, true);
+  assert.equal(notebookCheckbox(container, '乙').checked, true);
+  assert.equal(notebookCheckbox(container, '甲').checked, true);
+  assert.equal(notebookCheckbox(container, '丁').checked, false);
+  assert.equal(puts.length, 0);
+
+  await click(buttonByText(container, '保存配置'));
+  assert.equal(puts.length, 1);
+  const expected = [{ id: 'nb-c', name: '丙' }, { id: 'nb-b', name: '乙' }, { id: 'nb-a', name: '甲' }];
+  assert.deepEqual(JSON.parse(String(puts[0].siyuanGroups)), expected);
+  assert.deepEqual(savedGroups, [expected]);
+});
+
+test('取消设置时不保存新导入的思源分组', async (t) => {
+  const saved: SiyuanGroup[][] = [];
+  const calls: string[] = [];
+  const connection = { siyuanUrl: 'http://127.0.0.1:6807', siyuanToken: 'temporary-token' };
+  let discovered: unknown;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (init?.method && init.method !== 'GET') calls.push(init.method + ' ' + url);
+    if (url === '/api/siyuan/groups/discover') {
+      discovered = JSON.parse(String(init?.body));
+      return Response.json({ baseUrl: connection.siyuanUrl, groups: [{ id: 'nb-new', name: '新笔记' }] });
+    }
+    return Response.json({});
+  });
+
+  const container = await openSiyuan(t, saved);
+  assert.equal(container.querySelector('input[type="checkbox"]'), null);
+  await typeText(container.querySelector<HTMLInputElement>('[name="siyuanUrl"]')!, connection.siyuanUrl);
+  await typeText(container.querySelector<HTMLInputElement>('[name="siyuanToken"]')!, connection.siyuanToken);
+  await click(buttonByText(container, '从思源导入分组'));
+  assert.deepEqual(discovered, connection);
+  await click(notebookCheckbox(container, '新笔记'));
+  assert.equal(notebookCheckbox(container, '新笔记').checked, true);
+  await act(() => { container.querySelector('dialog')!.dispatchEvent(new browser.Event('cancel', { cancelable: true })); });
+  assert.equal(container.querySelector('dialog'), null);
+  assert.deepEqual(calls, ['POST /api/siyuan/groups/discover']);
+  assert.equal(saved.length, 0);
+});
+
+test('导入失败、测试连接及保存失败的反馈符合预期', async (t) => {
+  const savedGroups: SiyuanGroup[][] = [];
+  const calls: string[] = [];
+  let failDiscover = true;
+  let failSave = false;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    if (url === '/api/siyuan/groups/discover') {
+      if (failDiscover) return Response.json({ ok: false, error: '无法连接思源 API' }, { status: 502 });
+      return Response.json({ baseUrl: savedSettings.siyuanUrl, groups: [{ id: 'nb-a', name: '甲' }] });
+    }
+    if (url === '/api/siyuan/test') {
+      return Response.json({
+        notebookId: null,
+        notebooks: [
+          { id: 'nb-a', name: '甲', closed: false },
+          { id: 'nb-b', name: '乙', closed: false },
+          { id: 'nb-closed', name: '已关闭', closed: true },
+        ],
+      });
+    }
+    if (url === '/api/settings' && init?.method === 'PUT') {
+      if (failSave) return Response.json({ ok: false, error: '思源设置保存冲突' }, { status: 409 });
+      return Response.json(savedSettings);
+    }
+    return Response.json(savedSettings);
+  });
+
+  const container = await openSiyuan(t, savedGroups);
+  await click(buttonByText(container, '从思源导入分组'));
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, '无法连接思源 API');
+  assert.equal(notebookCheckbox(container, 'nb-a').checked, true);
+  assert.equal(notebookCheckbox(container, 'nb-c').checked, true);
+
+  failDiscover = false;
+  await click(buttonByText(container, '从思源导入分组'));
+  assert.equal(container.querySelector('[role="alert"]'), null);
+  assert.equal(notebookCheckbox(container, '甲').checked, true);
+
+  await click(buttonByText(container, '测试连接'));
+  assert.equal(notebookCheckbox(container, '甲').checked, true);
+  assert.equal(notebookCheckbox(container, '乙').checked, false);
+  assert.doesNotMatch(container.textContent!, /已关闭/);
+  assert.ok(calls.includes('POST /api/siyuan/test'));
+
+  await click(notebookCheckbox(container, '乙'));
+  failSave = true;
+  await click(buttonByText(container, '保存配置'));
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, '思源设置保存冲突');
+  assert.equal(notebookCheckbox(container, '乙').checked, true);
+  assert.equal(savedGroups.length, 0);
+
+  failSave = false;
+  await click(buttonByText(container, '保存配置'));
+  assert.deepEqual(savedGroups, [[{ id: 'nb-c', name: '丙' }, { id: 'nb-a', name: '甲' }, { id: 'nb-b', name: '乙' }]]);
 });

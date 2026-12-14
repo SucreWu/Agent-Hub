@@ -72,6 +72,38 @@ function mergeWorktreeEntries(workerBranch: string): string[] {
 
 const subtask = 'T-015-S2';
 
+test('首次建集成分支拒绝已漂移的获批基线，创建后中断可以按同轮凭据认领', async (t) => {
+  const { repo, worktreesRoot, base } = repository(t);
+  const scope = roundScope(repo, worktreesRoot);
+  write(repo, '新文件.txt', '目标提交变化');
+  const current = commit(repo, '推进目标');
+  await assert.rejects(operations.createRoundIntegration(scope, 'main', { approvedBase: base }), /偏离获批基线/);
+  const branch = await operations.createRoundIntegration(scope, 'main', { approvedBase: current });
+  assert.deepEqual(await operations.createRoundIntegration(scope, 'main', { approvedBase: current }), branch);
+  const site = await operations.createRoundWorktree(scope, subtask, current, true);
+  assert.deepEqual(await operations.createRoundWorktree(scope, subtask, current, true), site);
+  const owner = path.join(git(site.worktreePath, 'rev-parse', '--absolute-git-dir'), 'agent-hub-owner.json');
+  unlinkSync(owner);
+  await assert.rejects(operations.createRoundWorktree(scope, subtask, current, true));
+  const creating = 'refs/agent-hub/creating/' + site.branchName;
+  git(repo, 'update-ref', creating, current);
+  assert.deepEqual(await operations.createRoundWorktree(scope, subtask, current, true), site);
+  assert.ok(existsSync(owner));
+  assert.equal(git(repo, 'for-each-ref', '--format=%(objectname)', creating), '');
+  const otherId = 'T-015-S3';
+  const halfBranch = site.branchName.replace(subtask, otherId);
+  const halfPath = path.join(path.dirname(site.worktreePath), otherId);
+  git(repo, 'update-ref', 'refs/agent-hub/creating/' + halfBranch, current);
+  git(repo, 'branch', halfBranch, current);
+  mkdirSync(halfPath);
+  const partial = await operations.createRoundWorktree(scope, otherId, current, true);
+  assert.equal(partial.worktreePath, halfPath);
+  assert.equal(git(halfPath, 'branch', '--show-current'), halfBranch);
+  write(site.worktreePath, '人工修改.txt', '不能认领');
+  await assert.rejects(operations.createRoundWorktree(scope, subtask, current, true), /未提交/);
+  assert.equal(readFileSync(path.join(site.worktreePath, '人工修改.txt'), 'utf8'), '不能认领');
+});
+
 test('调度器禁用 Git hooks，普通 Git 仍使用仓库配置', async (t) => {
   const { root, repo, worktreesRoot } = repository(t);
   const hooksPath = path.join(repo, '.git', 'observed-hooks').replaceAll(path.sep, '/');
@@ -413,6 +445,26 @@ function integrationFixture(t: TestContext, verifyScript = '') {
   };
   return { repo, integration, base, options };
 }
+
+test('候选审查在挂载依赖和验收之前执行，审查改写候选时阻断发布', async (t) => {
+  const { repo, options, base } = integrationFixture(t, 'console.log("已校验")');
+  write(repo, 'node_modules/local-dependency/index.js', 'module.exports = 42;');
+  const logs: string[] = [];
+  let reviewed = false;
+  await assert.rejects(operations.publishCandidate(repo, {
+    ...options,
+    onCandidate: async (cwd, sha) => {
+      assert.equal(sha, git(cwd, 'rev-parse', 'HEAD'));
+      assert.equal(existsSync(path.join(cwd, 'node_modules')), false);
+      write(cwd, '交付 内容.txt', '审查过程中改写了已审查内容');
+      reviewed = true;
+    },
+    onLog: (_, message) => logs.push(message),
+  }), /未提交改动/);
+  assert.ok(reviewed);
+  assert.deepEqual(logs, []);
+  assert.equal(git(repo, 'rev-parse', 'main'), base);
+});
 
 test('已检出目标安全快进，校验依赖可用，发布 SHA 等于校验时的 HEAD', async (t) => {
   const fixture = integrationFixture(t, [

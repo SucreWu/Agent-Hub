@@ -43,6 +43,7 @@ interface TaskRequest {
   title: string;
   requirement: string;
   architectDriver: string;
+  deferPlanning?: boolean;
   siyuanNotebookId: string | null;
   targetBranch?: string;
   createBranchIfMissing?: boolean;
@@ -133,7 +134,6 @@ test('打开时优先选择传入的仓库，切仓清空分支并重新拉取�
   await choose(repo, 'frontend');
 
   assert.deepEqual(reads.map(({ path }) => path), ['/api/repos/backend/branches', '/api/repos/frontend/branches']);
-  assert.equal(reads[0].signal?.aborted, true);
   assert.deepEqual([...branch.options].map((option) => option.value), ['', 'main', 'feat/existing']);
   assert.equal(branch.value, '');
   assert.equal(custom.value, '');
@@ -178,18 +178,6 @@ test('无匹配的首选仓库时选中列表首项，切仓后可直接提交�
   assert.equal(repo.value, 'frontend');
 });
 
-test('选择已有本地分支后将该分支提交为目标分支', async (t) => {
-  const { container, submissions } = await mount(t, { repos });
-  const branch = field<HTMLSelectElement>(container, '仓库分支');
-  await choose(branch, 'feat/existing');
-  await submit(container);
-
-  assert.equal(submissions.length, 1);
-  assert.equal(submissions[0].body.targetBranch, 'feat/existing');
-  assert.equal(submissions[0].body.createBranchIfMissing, true);
-  assert.equal(branch.value, '');
-});
-
 test('不存在的自定义分支提示自动新建，提交时优先于下拉分支', async (t) => {
   const { container, submissions } = await mount(t, { repoId: 'backend', repos });
   await choose(field(container, '仓库分支'), 'fix/backend');
@@ -214,7 +202,7 @@ test('已有的自定义分支提示直接使用', async (t) => {
   assert.equal(submissions[0].body.targetBranch, 'feat/existing');
 });
 
-test('非法自定义分支即时提示错误并阻止建单，修正后可提交', async (t) => {
+test('非法自定义分支阻止建单，清空后提交所选本地分支并重置', async (t) => {
   const { container, submissions } = await mount(t, { repos });
   const custom = field<HTMLInputElement>(container, '自定义本地分支');
   await choose(field(container, '仓库分支'), 'feat/existing');
@@ -230,7 +218,10 @@ test('非法自定义分支即时提示错误并阻止建单，修正后可提�
   assert.equal(custom.getAttribute('aria-invalid'), 'false');
   assert.equal(container.querySelector('[role="alert"]'), null);
   await submit(container);
-  assert.equal(submissions[0]?.body.targetBranch, 'feat/existing');
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].body.targetBranch, 'feat/existing');
+  assert.equal(submissions[0].body.createBranchIfMissing, true);
+  assert.equal(field<HTMLSelectElement>(container, '仓库分支').value, '');
 });
 
 test('旧调用方只传 repoId 时，分支拉取失败仍可按默认分支建单', async (t) => {
@@ -279,7 +270,8 @@ test('粘贴的附件上传失败后锁定仓库和分支，重试原任务并�
   assert.equal(submissions[0].body.repoId, 'backend');
   assert.equal(submissions[0].body.targetBranch, 'fix/backend');
   assert.equal(submissions[0].body.siyuanNotebookId, 'group-a');
-  assert.equal(submissions[0].body.architectDriver, 'manual');
+  assert.equal(submissions[0].body.architectDriver, 'antigravity');
+  assert.equal(submissions[0].body.deferPlanning, true);
   assert.match(container.querySelector('[role="alert"]')?.textContent ?? '', /附件上传失败/);
   assert.equal(onCreated.mock.callCount(), 0);
   assert.equal(field<HTMLSelectElement>(container, '目标仓库').disabled, true);

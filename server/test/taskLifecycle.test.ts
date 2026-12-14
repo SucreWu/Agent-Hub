@@ -172,10 +172,10 @@ async function fixture(t: TestContext, verifyCommand = 'node verify.cjs') {
   });
   const route = 'tasks/' + task.id;
   const detail = () => api<Detail>(route);
-  const publish = (proposalMarkdown: string, subtasks: ProposalSubtaskInput[]) =>
-    api(route + '/proposal', { proposalMarkdown, subtasks });
+  const publish = async (proposalMarkdown: string, subtasks: ProposalSubtaskInput[]) =>
+    api(route + '/proposal', { proposalVersion: (await detail()).task.proposalVersion, proposalMarkdown, subtasks });
   const approve = (page: Detail, status = 200) =>
-    api(route + '/approve', { proposalVersion: page.task.proposalVersion, comment: page.task.proposalMarkdown }, status);
+    api(route + '/approve', { proposalVersion: page.task.proposalVersion, allowUnverified: true, comment: page.task.proposalMarkdown }, status);
   const settled = () => until(async () => {
     const page = await detail();
     return ['RUNNING', 'VERIFYING'].includes(page.task.status) ? undefined : page;

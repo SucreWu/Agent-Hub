@@ -4,12 +4,24 @@ import { EventEmitter } from 'node:events';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { displayManagedPath } from './runtimePaths.js';
+import {
+  actionCard, actionCards, assertActionsSettled, captureActionScope, finishAction, inspectAction,
+  offerAction, queueAction, recoverSupervisorActions, cancelTaskWaits, readActionWait, removeActionWait,
+  saveActionWait, waitSiteDigest,
+} from './supervisorActions.js';
+import type { ActionReceipt } from './types.js';
 import { runCliWorker, type RunCliOptions, type RunCliResult } from './adapters/index.js';
 import { effectiveRunConfig, resolveEffectiveModelConfig } from './adapters/cliSupport.js';
 import { invalidateCliUsageCache, markCliQuotaExhausted } from './adapters/usageTracker.js';
 import type { SupervisorCliOptions } from './adapters/supervisorCli.js';
 import { getAttachmentContext } from './attachments.js';
-import { db, nowIso, ProposalStoreError, store, WORKTREES_DIR } from './db.js';
+import { withPlanningWorkspace } from './planningWorkspace.js';
+import { readApprovalSnapshot, validateSnapshotFiles, getApprovedVerify, validateTargetSha } from './approvalSnapshot.js';
+import { addEvidence, checkImplementation, checkWorkerRole, confirmReadOnly, deliveryLines, invalidateLaterWaves,
+  integrationSeed, restartIntegration, reworkBase, REVIEW_FORMAT, saveVerdict } from './waveEvidence.js';
+import type { ApprovalSnapshot } from './types.js';
+import { db, nowIso, ProposalStoreError, store, WORKTREES_DIR, writeTransaction } from './db.js';
+import { assertDeliverySettled, beginDelivery, hasPendingDelivery, reconcileDelivery } from './deliveryJournal.js';
 import {
   advanceConflictSource,
   cleanupRoundIntegration,
@@ -20,6 +32,7 @@ import {
   finalizeWorktreeReview,
   gitExec,
   GitMergeConflictError,
+  integrationHead,
   mergeBranchInto,
   OwnedPathViolation,
   prepareConflictWorktree,
@@ -69,7 +82,7 @@ const supervisorChat = new SupervisorChat({
   prepare: prepareSupervisorTurn,
   recordUsage: (message, options, result) => recordExecutionUsage(message.taskId, message.subtaskId, 'supervisor_chat', options, result),
   emit: emitEvent,
-  finalMessage: (message) => publicChatMessage(withSupervisorAction(message)),
+  finalMessage: (message, scope) => publicChatMessage(withSupervisorAction(message, scope)),
   log: ({ taskId, subtaskId, workerId }, detail) => log(taskId, 'error', detail, subtaskId, workerId),
 });
 
@@ -80,7 +93,7 @@ export class ConflictRequestError extends Error {
 }
 
 function resolveTaskTargetBranch(task: TaskRecord, repo: RepoRecord): string {
-  return task.targetBranch?.trim() || repo.defaultBranch || 'main';
+  return task.approvalSnapshot?.targetBranch || task.targetBranch?.trim() || repo.defaultBranch || 'main';
 }
 
 function emitEvent(type: string, payload: unknown): void {
@@ -134,11 +147,6 @@ function modelDescription(worker: WorkerProfile, override?: ModelConfig): string
   return `模型：${model || 'CLI 默认'}，推理强度：${reasoningEffort || 'CLI 默认'}`;
 }
 
-function getEnabledWorker(workerId: string): WorkerProfile | null {
-  const worker = store.getWorker(workerId);
-  return worker && worker.status !== 'DISABLED' ? worker : null;
-}
-
 function requireSubtaskWorker(workerId: string): WorkerProfile {
   const worker = store.getWorker(workerId);
   if (!worker) throw new ChatRequestError(404, `找不到工人 ${workerId}，请手动转派其他 CLI`);
@@ -188,7 +196,9 @@ function readSupervisorAction(value: unknown): SupervisorAction | null {
   return null;
 }
 
-export function withSupervisorAction(message: TaskMessage): TaskMessage {
+export function withSupervisorAction(
+  message: TaskMessage, scope?: ReturnType<typeof captureActionScope>, cards?: ReturnType<typeof actionCards>,
+): TaskMessage {
   if (message.mode !== 'diagnose' || message.role !== 'assistant' ||
       (message.deliveryStatus !== undefined && message.deliveryStatus !== 'completed')) {
     return message;
@@ -197,12 +207,16 @@ export function withSupervisorAction(message: TaskMessage): TaskMessage {
   if (!block) {
     return message;
   }
+  let action: SupervisorAction | null;
   try {
-    const action = readSupervisorAction(JSON.parse(block[1]));
-    return action ? { ...message, action } : message;
+    action = readSupervisorAction(JSON.parse(block[1]));
   } catch {
     return message;
   }
+  if (!action) return message;
+  if (scope) offerAction(message, scope, action);
+  const original = cards ? cards.get(message.id) : actionCard(message);
+  return { ...message, action: { ...action, ...original } };
 }
 
 async function runSubtaskChat(
@@ -258,6 +272,7 @@ export function assertSupervisorChatIdle(taskId: string): void {
 }
 
 export function recoverSupervisorChat(): void {
+  recoverSupervisorActions();
   supervisorChat.recover();
 }
 
@@ -390,15 +405,30 @@ export function hasActiveExecution(taskId: string): boolean {
 }
 
 export async function publishTaskProposal(
-  task: TaskRecord, proposalMarkdown: string, subtasks: ProposalSubtaskInput[], source: '架构师' | '监工' | '规划器'
+  task: TaskRecord, proposalMarkdown: string, subtasks: ProposalSubtaskInput[], source: '架构师' | '监工' | '规划器',
+  snapshot?: ApprovalSnapshot, actionId?: string,
 ) {
-  const published = store.publishProposal(task.id, {
-    expectedStatus: task.status, expectedVersion: task.proposalVersion, proposalMarkdown, subtasks,
+  const repo = store.getRepo(task.repoId);
+  if (!repo) throw new ProposalStoreError('未找到方案所属仓库', 404);
+  assertDeliverySettled(task);
+  const approvalSnapshot = snapshot ?? await readApprovalSnapshot(task, repo);
+  const published = writeTransaction(db, () => {
+    if (actionId && (store.getTask(task.id)?.updatedAt !== task.updatedAt || hasActiveExecution(task.id))) {
+      throw new ProposalStoreError('生成快照期间任务已变更，请重新确认监工方案', 409);
+    }
+    const plan = store.publishProposal(task.id, {
+      approvalSnapshot,
+      expectedStatus: task.status, expectedVersion: task.proposalVersion, proposalMarkdown, subtasks,
+    });
+    const receipt = actionId ? finishAction(actionId, 'applied', '已提交新方案，等待审批') : undefined;
+    return { ...plan, receipt };
   });
   log(task.id, 'info', `${source}已提交方案 v${published.task.proposalVersion}（${published.subtasks.length} 个子任务），等待审批`);
   emitEvent('task_updated', { taskId: task.id });
-  await cleanupPreviousExecution(published.previous);
-  return { task: published.task, subtasks: published.subtasks };
+  await cleanupPreviousExecution(published.previous).catch((error) => {
+    log(task.id, 'warn', `方案已发布，清理旧现场失败：${error instanceof Error ? error.message : String(error)}`);
+  });
+  return { task: published.task, subtasks: published.subtasks, receipt: published.receipt };
 }
 
 export function deleteSupervisorChatSession(taskId: string, workerId: string): void {
@@ -424,6 +454,19 @@ export function deliverSupervisorChat(taskId: string, input: DeliveryChatInput) 
     model: input.model ?? requestModelConfig.getStore()?.model,
     reasoningEffort: input.reasoningEffort ?? requestModelConfig.getStore()?.reasoningEffort,
   });
+}
+
+/** 原会话续接允许工人继续写入，仅限有明确写入范围且尚未封存的开发现场。 */
+function requireResumeWorker(item: SubtaskRecord): WorkerProfile {
+  if (item.kind !== 'implement' || !item.ownedPaths.length) {
+    throw new ChatRequestError(409, '只读审查和验证节点不能原地续聊，请改用只读监工咨询');
+  }
+  if (item.reviewedSha || item.status === 'DONE') {
+    throw new ChatRequestError(409, '成果已封存，请使用监工返工重新审查，或改用只读监工咨询');
+  }
+  const worker = getChatWorker(item.workerId);
+  checkWorkerRole(item, worker);
+  return worker;
 }
 
 export async function chatWithSupervisor(taskId: string, input: TaskChatInput): Promise<TaskMessage> {
@@ -462,7 +505,7 @@ export async function chatWithSupervisor(taskId: string, input: TaskChatInput): 
     }
     assertSupervisorChatIdle(taskId);
 
-    getChatWorker(workerId);
+    requireResumeWorker(subtask);
     reserveSubtask(taskId, id);
     activeSubtaskResumes.add(taskId);
     const control = getTaskControl(taskId);
@@ -475,7 +518,7 @@ export async function chatWithSupervisor(taskId: string, input: TaskChatInput): 
         throw new ChatRequestError(409, '等待工人期间子任务会话或执行现场已变更');
       }
       return await runSubtaskChat(taskId, message, id, {
-        worker: getChatWorker(workerId),
+        worker: requireResumeWorker(current),
         modelOverride: model || current.model,
         reasoningEffortOverride: reasoningEffort || current.reasoningEffort,
         cwd: worktreePath,
@@ -559,7 +602,7 @@ function prepareSupervisorTurn(message: TaskMessage, onText: SupervisorCliOption
     `任务：${task.id} ${task.title}（${task.status}）\n需求：\n${task.requirement}`,
     `当前方案：\n${task.proposalMarkdown || '暂无方案'}`,
     `关注的子任务：${subtask?.id ?? '全部'}`,
-    subtask?.worktreePath ? '当前目录就是所选子任务的工作树。' : '',
+    subtask?.worktreePath ? '当前目录包含所选子任务的现场文件。' : '',
     `子任务状态和报错：\n${subtasks.join('\n') || '暂无子任务'}`,
     `可用工人列表：${availableWorkers.join('、') || '暂无'}`,
     `最近 50 条运行日志：\n${logs.join('\n') || '暂无日志'}`,
@@ -579,7 +622,7 @@ function prepareSupervisorTurn(message: TaskMessage, onText: SupervisorCliOption
   ].filter(Boolean).join('\n\n');
 
   return {
-    worker: { ...worker, extraArgs: [] }, cwd, prompt, imagePaths: attachments.imagePaths, onText,
+    worker: { ...worker, permission: 'read-only', extraArgs: [] }, cwd, prompt, imagePaths: attachments.imagePaths, onText,
     modelOverride: message.model, reasoningEffortOverride: message.reasoningEffort,
     resumeSessionId: store.getSupervisorCliSession(taskId, worker.id, subtaskId),
   };
@@ -593,7 +636,35 @@ function workerAssignmentPatch(subtask: SubtaskRecord, workerId: string) {
   };
 }
 
-export async function dispatchSupervisorAction(taskId: string, input: unknown): Promise<void> {
+/** 恢复只接受服务端保存的派工内容，客户端不能改写原指令或接手工人。 */
+export function resumeSupervisorAction(taskId: string, actionId: string, token: string): Promise<ActionReceipt> {
+  const saved = readActionWait(taskId, actionId, token);
+  if (saved.previous) return Promise.resolve(saved.previous);
+  return dispatchSupervisorAction(taskId, { ...saved.action, binding: saved.binding }, true, saved);
+}
+
+async function waitingGitDigest(task: TaskRecord, site: SubtaskRecord): Promise<string> {
+  const repo = store.getRepo(task.repoId);
+  if (!repo) throw new ProposalStoreError('排队现场缺少仓库', 409);
+  const target = await readBranchCommit(repo, resolveTaskTargetBranch(task, repo));
+  const integration = task.integrationBranch ? await integrationHead(repo.path, task.integrationBranch) : null;
+  let files: string[] = [];
+  if (site.worktreePath) {
+    const { worktreePath } = await resumeSubtaskSite(task, repo.path, site);
+    files = await Promise.all([
+      gitExec(worktreePath, ['rev-parse', 'HEAD']),
+      gitExec(worktreePath, ['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z']),
+      readWorktreeTree(worktreePath),
+    ]);
+  }
+  return createHash('sha256').update(JSON.stringify([target, integration, files])).digest('hex');
+}
+
+type WaitProof = { workerId: string; siteDigest: string; gitDigest: string };
+
+export async function dispatchSupervisorAction(
+  taskId: string, input: unknown, requireBinding = false, recovery?: WaitProof,
+): Promise<ActionReceipt> {
   const action = readSupervisorAction(input);
   if (!action) {
     throw new ChatRequestError(400, '监工动作类型无效或缺少必填字段');
@@ -602,6 +673,11 @@ export async function dispatchSupervisorAction(taskId: string, input: unknown): 
   if (!task) {
     throw new ChatRequestError(404, '找不到任务');
   }
+  const inspected = inspectAction(task, action, input, !requireBinding, Boolean(recovery));
+  if (inspected.previous) return inspected.previous;
+  assertDeliverySettled(task);
+  const { binding, fromCard } = inspected;
+  const { actionId } = binding;
   assertSupervisorChatIdle(taskId);
 
   if (action.type === 'update_proposal') {
@@ -611,8 +687,14 @@ export async function dispatchSupervisorAction(taskId: string, input: unknown): 
     if (!action.subtasks?.length) {
       throw new ChatRequestError(400, '监工动作缺少非空子任务清单，请补充完整方案后重新提交');
     }
-    await publishTaskProposal(task, action.proposalMarkdown, action.subtasks, '监工');
-    return;
+    queueAction(taskId, action, binding, fromCard);
+    try {
+      const published = await publishTaskProposal(task, action.proposalMarkdown, action.subtasks, '监工', undefined, actionId);
+      return published.receipt!;
+    } catch (error) {
+      finishAction(actionId, 'failed', error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }
 
   const subtask = store.getSubtask(action.subtaskId);
@@ -643,10 +725,19 @@ export async function dispatchSupervisorAction(taskId: string, input: unknown): 
       store.getWorker(workerId)?.permission === 'read-only') {
     throw new ChatRequestError(400, `子任务 ${subtask.id} 包含待修改的文件范围，不能转派给只读工人 (${workerId})`);
   }
+  if (recovery) {
+    writeTransaction(db, () => {
+      queueAction(taskId, action, binding, fromCard, true);
+      removeActionWait(actionId);
+    });
+  } else {
+    queueAction(taskId, action, binding, fromCard);
+  }
   reserveSubtask(taskId, subtask.id);
   const control = getTaskControl(taskId);
   const slot = waitForWorker(workerId);
-  const launch = startSubtaskAction(task, subtask, action, workerId, waitForTaskSlot(slot, control), control);
+  const ready = waitForTaskSlot(slot, control);
+  const launch = startSubtaskAction(task, subtask, action, workerId, ready, control, actionId, slot.queued, recovery);
   // 首次申请也可能直接被拒绝，此时将业务错误交还调用方。
   if (!slot.queued) return launch;
 
@@ -656,32 +747,61 @@ export async function dispatchSupervisorAction(taskId: string, input: unknown): 
       log(taskId, 'error', `排队的监工派工未执行：${error instanceof Error ? error.message : error}`, subtask.id, workerId);
     }
   });
+  // 出队、撤销与采集快照可能交错。仅在仍然等待名额时登记恢复凭据。
+  let waiting = true;
+  const leave = () => { waiting = false; };
+  void ready.then(leave, leave);
+  try {
+    const digest = waitSiteDigest(task, subtask, workerId, action);
+    const gitDigest = recovery?.gitDigest ?? await waitingGitDigest(task, subtask);
+    if (waiting && !control.paused) saveActionWait(actionId, workerId, digest, gitDigest);
+  } catch (error) {
+    log(taskId, 'warn', `无法保留排队凭据，服务重启后需重新下发：${String(error)}`, subtask.id, workerId);
+  }
+  if (!waiting) return launch;
   log(taskId, 'info', `监工派工已排队，等待工人 ${workerId} 的执行名额`, subtask.id, workerId);
+  emitEvent('task_updated', { taskId });
+  return { actionId, subtaskId: subtask.id, status: 'queued', detail: '已排队，等待分配工人' };
 }
 
 async function startSubtaskAction(
   task: TaskRecord, subtask: SubtaskRecord, action: Exclude<SupervisorAction, { type: 'update_proposal' }>,
-  workerId: string, slot: Promise<() => void>, control: TaskPauseControl,
-): Promise<void> {
+  workerId: string, slot: Promise<() => void>, control: TaskPauseControl, actionId: string, queued: boolean,
+  recovery?: WaitProof,
+): Promise<ActionReceipt> {
   let releaseSlot: (() => void) | undefined;
   try {
     releaseSlot = await slot;
+    if (queued) removeActionWait(actionId);
     if (!getReservedSubtask(task, subtask, true)) throw new ChatRequestError(409, '等待派工期间任务或子任务已变更');
     requireSubtaskWorker(workerId);
-    const prepared = await prepareSubtaskAction(task, subtask, action);
+    if (recovery) {
+      await validateSnapshotFiles(task);
+      const gitDigest = await waitingGitDigest(task, subtask);
+      if (gitDigest !== recovery.gitDigest || recovery.siteDigest !== waitSiteDigest(task, subtask, workerId, action)) {
+        throw new ChatRequestError(409, '原排队指令的工人、分支或工作树已变化，请核对后重新下发');
+      }
+    }
+    const prepared = await prepareSubtaskAction(task, subtask, action, actionId);
     void runSingleSubtask(prepared.task, prepared.subtask, undefined, releaseSlot);
+    return prepared.receipt;
   } catch (error) {
     releaseSlot?.();
+    if (queued) removeActionWait(actionId);
+    const receipt = finishAction(actionId, queued || control.paused || recovery ? 'interrupted' : 'failed',
+      control.paused ? '暂停时取消了派工，请重新下发' : error instanceof Error ? error.message : String(error));
+    emitEvent('task_updated', { taskId: task.id });
     await releaseSubtask(task.id, subtask.id);
     if (!control.paused) throw error;
+    return receipt;
   }
 }
 
 async function prepareSubtaskAction(
   task: TaskRecord,
   subtask: SubtaskRecord,
-  action: Exclude<SupervisorAction, { type: 'update_proposal' }>
-): Promise<{ task: TaskRecord; subtask: SubtaskRecord }> {
+  action: Exclude<SupervisorAction, { type: 'update_proposal' }>, actionId: string,
+): Promise<{ task: TaskRecord; subtask: SubtaskRecord; receipt: ActionReceipt }> {
   const taskId = task.id;
   const patch: Parameters<typeof store.updateSubtask>[1] = { status: 'PENDING', errorMessage: null };
   let heading = '监工返工指令';
@@ -704,6 +824,7 @@ async function prepareSubtaskAction(
     }
   }
   const renew = task.status === 'DONE' || (subtask.status === 'DONE' && await alreadyIntegrated(task, repo, subtask));
+  const checkpoint = renew ? await reworkBase(task, subtask, repo.path) : null;
   if (!renew && subtask.worktreePath) {
     const site = await resumeSubtaskSite(task, repo.path, subtask);
     if (action.type === 'reassign_subtask') {
@@ -716,37 +837,44 @@ async function prepareSubtaskAction(
   }
   requireSubtaskWorker(patch.workerId ?? subtask.workerId);
   let cleanup: TaskGitResources | undefined;
-  if (renew) {
-    const { previous } = store.renewSubtaskExecution(subtask.id, {
-      expectedVersion: task.proposalVersion, executionRunId: task.executionRunId!, executionId: subtask.executionId!,
-    });
-    store.updateSubtask(subtask.id, patch);
-    cleanup = task.status === 'DONE' ? previous : {
-      task: { ...previous.task, integrationBranch: null }, subtasks: [subtask],
-    };
-  } else if (subtask.reviewedSha) {
-    // 同波次尚未合入的成果继续在原基线上返工，旧审查凭据与派工指令在同一事务中交替。
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const reset = db.prepare(`UPDATE subtasks SET reviewed_sha = NULL, diff_text = ''
+  let prepared: { task: TaskRecord; subtask: SubtaskRecord; receipt: ActionReceipt };
+  let invalidated: string[];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (checkpoint && activeSubtasks.get(taskId)?.size !== 1) {
+      throw new ChatRequestError(409, '另有任务正在派发，暂时不能切换集成现场');
+    }
+    invalidated = invalidateLaterWaves(task, subtask);
+    if (renew) {
+      const { previous } = store.renewSubtaskExecution(subtask.id, {
+        expectedVersion: task.proposalVersion, executionRunId: task.executionRunId!, executionId: subtask.executionId!,
+      });
+      cleanup = task.status === 'DONE' ? previous : {
+        task: { ...previous.task, integrationBranch: null }, subtasks: [subtask],
+      };
+    } else if (subtask.reviewedSha) {
+      // 同波次尚未合入的成果继续在原基线上返工，旧审查凭据与派工指令在同一事务中交替。
+      const reset = db.prepare(`UPDATE subtasks SET reviewed_sha = NULL, diff_text = '',
+          checked_tree = NULL, verdict = NULL, review_summary = NULL
         WHERE id = ? AND execution_id = ? AND reviewed_sha = ? AND status = ?`)
         .run(subtask.id, subtask.executionId, subtask.reviewedSha, subtask.status);
       if (!reset.changes) throw new ChatRequestError(409, '返工前子任务审查记录已变更');
-      store.updateSubtask(subtask.id, patch);
       if (task.conflictInfo?.sourceBranch === subtask.branchName) {
         store.updateTask(taskId, { conflictInfo: null, summaryReport: '' });
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
     }
-  } else {
-    store.updateSubtask(subtask.id, patch);
+    if (checkpoint) restartIntegration(task, checkpoint);
+    const updated = store.updateSubtask(subtask.id, patch);
+    const current = store.getTask(taskId)!;
+    const running = current.status === 'RUNNING' ? current : store.updateTask(taskId, { status: 'RUNNING' });
+    const receipt = finishAction(actionId, 'applied', '派工指令已写入执行现场');
+    prepared = { task: running, subtask: updated, receipt };
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
   }
-  const current = store.getTask(taskId)!;
-  const running = current.status === 'RUNNING' ? current : store.updateTask(taskId, { status: 'RUNNING' });
-  const prepared = { task: running, subtask: store.getSubtask(subtask.id)! };
+  if (invalidated.length) log(taskId, 'warn', `上游返工，后续子任务等待重新验收：${invalidated.join('、')}`, subtask.id);
   if (cleanup) {
     // 事务已解除旧现场绑定，旧工作树回收在后台执行，避免阻塞监工下发响应。
     void cleanupPreviousExecution(cleanup).catch((error) => {
@@ -820,9 +948,11 @@ async function executeSubtask(
 
   const scope = { repoPath, taskId, roundId: expected.executionRunId };
   const hasSite = subtask.worktreePath || subtask.branchName || subtask.baseSha;
+  if (!checkRepeatedScope) await validateSnapshotFiles(task);
+  if (!hasSite) await integrationHead(repoPath, executionPlan(task).task.integrationBranch!, integrationSha);
   const binding = hasSite
     ? await resumeSubtaskSite(task, repoPath, subtask)
-    : await createRoundWorktree(scope, expected.executionId, integrationSha);
+    : await createRoundWorktree(scope, expected.executionId, integrationSha, true);
   const { worktreePath } = binding;
   if (!getReservedSubtask(task, subtask)) {
     // 刚创建且尚未绑定的工作树没有工人成果，释放其分支供下次派发使用。
@@ -846,11 +976,16 @@ async function executeSubtask(
       if (previous) throw new OwnedPathViolation(previous.paths, previous.commit);
     }
   }
+  const readOnly = currentSubtask.kind !== 'implement';
+  if (readOnly) await confirmReadOnly(worktreePath, binding.baselineSha);
   const ownedPaths = await resolveWorkerOwnedPaths(worktreePath, binding.baselineSha, currentSubtask.ownedPaths);
   const promptToRun = [
     `任务: ${currentSubtask.title}`,
     '',
     currentSubtask.prompt,
+    currentSubtask.acceptance ? '验收条件：' + currentSubtask.acceptance : '',
+    currentSubtask.requiredPaths.length ? '必改文件：' + currentSubtask.requiredPaths.join('、') : '',
+    readOnly ? REVIEW_FORMAT : '',
     '',
     ownedPaths.length > 0
       ? `重要约束：只允许修改以下路径范围内的文件：${ownedPaths.join(', ')}`
@@ -867,9 +1002,11 @@ async function executeSubtask(
   executionPlan(task);
   if (!getReservedSubtask(task, currentSubtask)) return;
   const worker = requireSubtaskWorker(subtask.workerId);
+  checkWorkerRole(currentSubtask, worker);
   log(taskId, 'info', `工人 ${worker.id} 启动子任务「${currentSubtask.title}」，${modelDescription(worker, currentSubtask)}，分支 ${binding.branchName}，基线 ${binding.baselineSha}，工作树 ${displayManagedPath(worktreePath)}`, currentSubtask.id, worker.id);
   const runOptions = {
     worker,
+    permissionOverride: readOnly ? 'read-only' : undefined,
     modelOverride: currentSubtask.model, reasoningEffortOverride: currentSubtask.reasoningEffort,
     cwd: worktreePath,
     imagePaths: attachments.imagePaths,
@@ -881,6 +1018,7 @@ async function executeSubtask(
   let repairInstruction = '';
   while (true) {
     assertTaskNotPaused(taskId, control);
+    checkWorkerRole(currentSubtask, requireSubtaskWorker(worker.id));
     const res = await runRecordedWorker(taskId, currentSubtask.id, 'subtask', {
       ...runOptions, resumeSessionId: sessionId,
       prompt: [promptToRun, repairInstruction, attachments.prompt].filter(Boolean).join('\n\n'),
@@ -902,11 +1040,27 @@ async function executeSubtask(
     store.updateSubtask(currentSubtask.id, { sessionId, lastOutput: res.finalMessage });
     await resumeSubtaskSite(task, repoPath, finished);
     assertTaskNotPaused(taskId, control);
+    if (readOnly) {
+      const tree = await confirmReadOnly(worktreePath, binding.baselineSha);
+      assertTaskNotPaused(taskId, control);
+      saveVerdict(task, finished, binding.baselineSha, tree, res.finalMessage, 'wave');
+      store.recordSubtaskReview(finished.id, expected, binding.baselineSha, '');
+      log(taskId, 'info', '只读验收通过，已登记文件树 ' + tree, finished.id, worker.id);
+      emitEvent('task_updated', { taskId });
+      return;
+    }
     try {
       const review = await finalizeWorktreeReview(
         worktreePath, binding.baselineSha, currentSubtask.ownedPaths, `完成子任务：${currentSubtask.title}`, retryCount > 0,
       );
+      await checkImplementation(currentSubtask, worktreePath, binding.baselineSha, review.changedFiles);
       assertTaskNotPaused(taskId, control);
+      const latestWorker = store.getWorker(worker.id);
+      if (!latestWorker) throw new ProposalStoreError('工人配置已移除，无法核实交付权限', 409);
+      checkWorkerRole(currentSubtask, latestWorker);
+      addEvidence(task, currentSubtask, 'implementation', {
+        baseSha: binding.baselineSha, reviewedSha: review.reviewedSha, files: review.changedFiles,
+      });
       store.recordSubtaskReview(currentSubtask.id, expected, review.reviewedSha, review.diffText);
       log(taskId, 'info', `子任务完成，已核实提交 ${review.reviewedSha}`, currentSubtask.id, worker.id);
       emitEvent('task_updated', { taskId });
@@ -1056,11 +1210,31 @@ function readConflictState(worktreePath: string): Promise<string[]> {
   ]);
 }
 
+/** 解冲突同样占用实例名额，出队时核对工人权限、任务轮次及暂停状态。 */
+async function runConflictWorker(
+  task: TaskRecord, subtaskId: string | null, control: TaskPauseControl, options: RunCliOptions,
+): Promise<RunCliResult> {
+  const workerId = options.worker.id;
+  const slot = waitForWorker(workerId);
+  if (slot.queued) log(task.id, 'info', `解冲突已排队，等待工人 ${workerId} 的执行名额`, subtaskId, workerId);
+  const release = await waitForTaskSlot(slot, control);
+  try {
+    assertTaskNotPaused(task.id, control);
+    executionPlan(task);
+    const worker = requireSubtaskWorker(workerId);
+    if (worker.permission !== 'workspace-write') throw new Error(`工人 ${workerId} 缺少工作树写入权限`);
+    return await runRecordedWorker(task.id, subtaskId, 'conflict', { ...options, worker });
+  } finally {
+    release();
+  }
+}
+
 export async function resolveConflictWithCli(taskId: string, workerId: string): Promise<void> {
   const task = store.getTask(taskId);
   if (!task) throw new ConflictRequestError(404, '找不到任务');
   if (hasActiveExecution(taskId) || hasActiveSupervisorChat(taskId)) throw new ConflictRequestError(409, '任务已有执行中的流程');
   const conflict = task.conflictInfo;
+  assertDeliverySettled(task);
   if (task.status !== 'PAUSED_ATTENTION' || !conflict) {
     throw new ConflictRequestError(409, '任务当前没有待处理的合并冲突');
   }
@@ -1101,7 +1275,7 @@ export async function resolveConflictWithCli(taskId: string, workerId: string): 
       assertTaskNotPaused(taskId, control);
       const automatic = !source && worktree.conflictFiles.length ? await readNonConflictDiff(worktree) : null;
       if (worktree.conflictFiles.length > 0) {
-        const result = await runRecordedWorker(taskId, source?.id ?? null, 'conflict', {
+        const result = await runConflictWorker(task, source?.id ?? null, control, {
           worker,
           cwd: worktree.worktreePath,
           prompt: [
@@ -1150,7 +1324,7 @@ export async function resolveConflictWithCli(taskId: string, workerId: string): 
           if (violations.length) throw new Error(`最终解冲突修改了非冲突文件：${violations.join('、')}`);
         }
         assertTaskNotPaused(taskId, control);
-        await advanceConflictSource(repo.path, sourceBranch, worktree.sourceCommit, resolvedCommit);
+        await advanceConflictSource(repo.path, sourceBranch, worktree.sourceCommit, resolvedCommit, control.controller.signal);
         assertTaskNotPaused(taskId, control);
         store.updateTask(taskId, { conflictInfo: null, summaryReport: '' });
       }
@@ -1220,7 +1394,7 @@ function hasExecutionSite(task: TaskRecord, item: SubtaskRecord): boolean {
 }
 
 function requireApprovedManifest(task: TaskRecord, subtasks = store.listSubtasks(task.id)): SubtaskRecord[] {
-  if (!task.executionRunId || task.proposalVersion < 1 || task.approvedProposalVersion !== task.proposalVersion ||
+  if (!task.approvalSnapshot || !task.executionRunId || task.proposalVersion < 1 || task.approvedProposalVersion !== task.proposalVersion ||
       !task.proposalMarkdown.trim() || !subtasks.length ||
       subtasks.some((item) => !hasExecutionSite(task, item)) ||
       (!task.integrationBranch && subtasks.every((s) => s.status === 'DONE'))) {
@@ -1236,6 +1410,7 @@ export async function pauseRunningTask(taskId: string): Promise<{ task: TaskReco
   try {
     const current = store.getTask(taskId);
     if (!current) throw new ProposalStoreError('找不到任务', 404);
+    if (hasPendingDelivery(current)) throw new ProposalStoreError('目标分支正在发布或核对结果，暂时无法暂停', 409);
     alreadyPausing = current.status === 'PAUSED' || isTaskPausing(taskId);
     if (alreadyPausing) {
       task = current;
@@ -1244,6 +1419,7 @@ export async function pauseRunningTask(taskId: string): Promise<{ task: TaskReco
         throw new ProposalStoreError('只有执行中或验收中的任务可以暂停', 409);
       }
       task = current.conflictInfo ? current : store.updateTask(taskId, { status: 'PAUSED', summaryReport: '' });
+      cancelTaskWaits(taskId);
     }
     db.exec('COMMIT');
   } catch (error) {
@@ -1317,6 +1493,7 @@ export function resumeApprovedTask(taskId: string): void {
   try {
     const task = store.getTask(taskId);
     if (!task) throw new ProposalStoreError('找不到任务', 404);
+    assertActionsSettled(task);
     manuallyPaused = task.status === 'PAUSED';
     if (!manuallyPaused && task.status !== 'PAUSED_ATTENTION' && task.status !== 'PAUSED_QUOTA') {
       throw new ProposalStoreError('只有已批准且暂停的执行轮次可以恢复', 409);
@@ -1405,6 +1582,11 @@ async function runSingleSubtask(
 }
 
 async function prepareIntegration(task: TaskRecord, repo: RepoRecord): Promise<string> {
+  if (hasPendingDelivery(task) && await reconcileDelivery(task.id) === 'published') {
+    log(task.id, 'info', '上次发布已在本地目标分支确认，任务已完成');
+    emitEvent('task_updated', { taskId: task.id });
+    throw new ExecutionPausedError('已补记上次发布结果，停止重复执行');
+  }
   const { integrationBranch } = executionPlan(task).task;
   const scope = { repoPath: repo.path, taskId: task.id, roundId: task.executionRunId! };
   if (integrationBranch) {
@@ -1415,7 +1597,10 @@ async function prepareIntegration(task: TaskRecord, repo: RepoRecord): Promise<s
   const pending = pendingIntegrations.get(scope.roundId);
   if (pending) return pending;
   // 同轮并行的监工派工共用首次创建结果，只有成功登记的分支才能启动工人。
-  const creation = createRoundIntegration(scope, resolveTaskTargetBranch(task, repo)).then((binding) => {
+  const checkpoint = integrationSeed(task);
+  const creation = createRoundIntegration(scope, resolveTaskTargetBranch(task, repo), {
+    checkpoint, approvedBase: checkpoint ?? task.approvalSnapshot?.targetSha,
+  }).then((binding) => {
     const current = store.getTask(task.id);
     // 创建期间暂停也要登记已创建的集成分支，继续时沿用同一轮次的基线。
     if (current?.status !== 'PAUSED' || current.executionRunId !== task.executionRunId ||
@@ -1443,6 +1628,9 @@ async function advanceTask(task: TaskRecord, startPendingWave: boolean): Promise
   try {
     const plan = executionPlan(task);
     requireApprovedManifest(plan.task, plan.subtasks);
+    await validateSnapshotFiles(plan.task);
+    assertTaskNotPaused(taskId, control);
+    assertActionsSettled(plan.task);
     const repo = store.getRepo(task.repoId);
     if (!repo) throw new Error('找不到目标仓库');
     const integrationBranch = await prepareIntegration(plan.task, repo);
@@ -1474,6 +1662,13 @@ async function advanceTask(task: TaskRecord, startPendingWave: boolean): Promise
 
       const unmerged = waveTasks.filter((subtask) => subtask.branchName && subtask.worktreePath);
       if (!(await integrateWave(task, repo, integrationBranch, unmerged, control))) return;
+      if (unmerged.length) {
+        const integrated = await integrationHead(repo.path, integrationBranch);
+        assertTaskNotPaused(taskId, control);
+        addEvidence(task, null, 'checkpoint', { wave, integrated, sites: waveTasks.map((item) => ({
+          id: item.id, executionId: item.executionId, baseSha: item.baseSha, reviewedSha: item.reviewedSha,
+        })) });
+      }
       // 已执行的波次全部合入后，后续尚未执行的波次可以自动启动。
       startPendingWave ||= unmerged.length > 0 || attempted?.has(wave) === true;
     }
@@ -1576,11 +1771,11 @@ async function integrateWave(
       if (!refs.length) {
         await mergeBranchInto(repo.path, st.branchName, integrationBranch, st.reviewedSha);
       } else {
-        const target = await gitExec(repo.path, ['rev-parse', '--verify', `refs/heads/${integrationBranch}^{commit}`]);
+        const target = await integrationHead(repo.path, integrationBranch);
         if (taskIsPaused(taskId, control)) return false;
         const ref = conflictReviewPrefix(task, st, st.reviewedSha) + target;
         if (refs.includes(ref)) {
-          await advanceConflictSource(repo.path, integrationBranch, target, st.reviewedSha);
+          await advanceConflictSource(repo.path, integrationBranch, target, st.reviewedSha, control.controller.signal);
         } else if (await gitExec(repo.path, ['merge-base', target, st.reviewedSha]) !== st.reviewedSha) {
           // 目标已移动。此前的冲突结果包含旧目标的历史，需要相对新目标重新检查实际引入的内容。
           log(taskId, 'warn', '集成分支已偏离解冲突时的目标父提交，需要重新复核', st.id);
@@ -1667,6 +1862,44 @@ function readBranchCommit(repo: RepoRecord, branch: string): Promise<string> {
   return gitExec(repo.path, ['rev-parse', '--verify', '--end-of-options', `refs/heads/${branch}^{commit}`]);
 }
 
+/** 当最终候选与已审文件树不同，必须在候选上重新获得必需审查结论。 */
+async function reviewCandidate(plan: TaskGitResources, repo: RepoRecord, cwd: string, sha: string, signal: AbortSignal) {
+  const { task } = plan;
+  await validateSnapshotFiles(task);
+  const reviewers = plan.subtasks.filter((item) => item.kind !== 'implement');
+  const tree = await gitExec(cwd, ['rev-parse', sha + '^{tree}']);
+  const control = getTaskControl(task.id);
+  for (const item of reviewers) {
+    const latest = store.getSubtask(item.id);
+    if (!latest || latest.executionId !== item.executionId) throw new Error('候选审查任务已变化');
+    if (latest.verdict === 'PASS' && latest.checkedTree === tree) continue;
+    assertTaskNotPaused(task.id, control);
+    const release = await waitForTaskSlot(waitForWorker(item.workerId), control);
+    try {
+      const attachments = await getAttachmentContext(task.id);
+      assertTaskNotPaused(task.id, control);
+      const worker = requireSubtaskWorker(item.workerId);
+      log(task.id, 'info', '最终候选变化，重新只读审查提交 ' + sha, item.id, worker.id);
+      const result = await runRecordedWorker(task.id, item.id, 'subtask', {
+        cwd, worker, signal, permissionOverride: 'read-only', imagePaths: attachments.imagePaths,
+        modelOverride: item.model, reasoningEffortOverride: item.reasoningEffort,
+        prompt: ['最终候选审查：' + sha, task.requirement, item.prompt, item.acceptance, REVIEW_FORMAT, attachments.prompt]
+          .filter(Boolean).join('\n\n'),
+        onLog: (level, line) => log(task.id, level, line, item.id, worker.id),
+      });
+      assertTaskNotPaused(task.id, control);
+      if (result.exitCode !== 0 || result.aborted) throw new Error('最终审查工人异常退出：' + item.id);
+      await confirmReadOnly(cwd, sha);
+      saveVerdict(task, item, sha, tree, result.finalMessage, 'candidate');
+    } finally {
+      release();
+    }
+  }
+  addEvidence(task, null, 'candidate', { sha, tree, verifyCommand: getApprovedVerify(task, repo),
+    reviewers: reviewers.map((item) => item.id) });
+  return tree;
+}
+
 /** 先发布到独立的临时候选引用，留下重新检查审批清单的机会，再按预期旧值快进真实目标。 */
 async function publishTaskCandidate(
   plan: TaskGitResources, repo: RepoRecord, integrationBranch: string, integrationSha: string, targetSha: string,
@@ -1676,34 +1909,83 @@ async function publishTaskCandidate(
   const targetBranch = resolveTaskTargetBranch(plan.task, repo);
   const candidateBranch = `agent-candidate/${randomUUID()}`;
   const ref = `refs/heads/${candidateBranch}`;
+  const verifyCommand = getApprovedVerify(plan.task, repo);
   await gitExec(repo.path, ['update-ref', '--no-deref', ref, targetSha, '']);
   let refSha = targetSha;
+  let candidateTree = '';
+  let inspectedSha: string | undefined;
   try {
     const result = await publishCandidate(repo.path, {
-      targetBranch: candidateBranch, targetSha, integrationBranch, integrationSha, verifyCommand: repo.verifyCommand,
+      targetBranch: candidateBranch, targetSha, integrationBranch, integrationSha, verifyCommand,
       signal,
+      onCandidate: async (cwd, sha) => {
+        inspectedSha = sha;
+        candidateTree = await reviewCandidate(plan, repo, cwd, sha, signal);
+      },
+      onVerification: (candidateSha, result) => {
+        addEvidence(plan.task, null, 'command', {
+          targetSha, integrationSha, candidateSha, tree: candidateTree, verifyCommand,
+          exitCode: result.exitCode, result: result.aborted ? 'aborted' : result.ok ? 'passed' : 'failed',
+          summary: result.output.slice(-2000),
+        });
+      },
       onLog: (level, text) => {
         for (const line of text.split(/\r?\n/).filter(Boolean)) log(plan.task.id, level, line);
       },
     });
     refSha = result.candidateSha;
+    await validateSnapshotFiles(plan.task);
     if (signal.aborted) throw new ExecutionPausedError('验收校验已手动暂停');
     checkVerification(plan, 'VERIFYING');
+    const summaryReport = [
+      `# 验收报告 — ${plan.task.id} ${plan.task.title}`,
+      '',
+      `- 目标仓库：\`${repo.name}\`（\`${repo.path}\`）`,
+      `- 目标基线：\`${targetBranch}\`，\`${targetSha}\``,
+      `- 集成提交：\`${integrationBranch}\`，\`${integrationSha}\``,
+      `- 本地目标分支已合入候选提交：\`${result.candidateSha}\``,
+      `- 候选文件树：\`${candidateTree}\``,
+      `- 校验命令：${result.verification === 'passed' ? `\`${verifyCommand}\` ✅ 通过（退出码 0）` : '未配置，已按审批跳过命令验证'}`,
+      '',
+      '## 子任务完成清单',
+      ...deliveryLines(plan, candidateTree),
+    ].join('\n');
+    addEvidence(plan.task, null, 'verification', { targetSha, integrationSha, candidateSha: result.candidateSha,
+      verifyCommand, result: result.verification, summary: result.output.slice(-2000) });
+    beginDelivery(plan.task, repo, targetBranch, targetSha, result.candidateSha, summaryReport);
+    let failure: unknown;
     try {
-      await advanceConflictSource(repo.path, targetBranch, targetSha, result.candidateSha);
+      await advanceConflictSource(repo.path, targetBranch, targetSha, result.candidateSha, signal,
+        { branch: integrationBranch, sha: integrationSha });
     } catch (error) {
-      if (await readBranchCommit(repo, targetBranch) !== targetSha) return null;
-      throw error;
+      failure = error;
     }
-    return result;
+    // 快进后若工作树检查失败，仍先核对引用，避免将已经落地的改动当作未发布重试。
+    const outcome = await reconcileDelivery(plan.task.id);
+    if (outcome === 'published') {
+      if (failure) log(plan.task.id, 'warn', `候选已合入，但需要核对目标工作树：${failure}`);
+      return result;
+    }
+    if (outcome === 'changed') return null;
+    throw failure ?? new Error('目标分支未能确认本次发布结果');
   } catch (error) {
+    if (inspectedSha && !signal.aborted) {
+      const retained = 'refs/agent-hub/candidates/' + plan.task.executionRunId + '/' + inspectedSha;
+      await gitExec(repo.path, ['update-ref', '--no-deref', retained, inspectedSha, '']).catch((reason) => {
+        log(plan.task.id, 'warn', '候选引用已存在或无法保存：' + reason);
+      });
+      addEvidence(plan.task, null, 'blocked', { targetSha, integrationSha, candidateSha: inspectedSha, retained,
+        reason: String(error).slice(-2000) });
+    }
     if (error instanceof GitMergeConflictError) {
       if (await readBranchCommit(repo, targetBranch) !== targetSha) return null;
       throw new GitMergeConflictError(integrationBranch, targetBranch, error.conflictFiles);
     }
     throw error;
   } finally {
-    await gitExec(repo.path, ['update-ref', '--no-deref', '-d', ref, refSha]);
+    if (!hasPendingDelivery(plan.task)) await gitExec(repo.path, ['update-ref', '--no-deref', '-d', ref, refSha]).catch((error) => {
+      log(plan.task.id, 'warn', `临时候选引用未能清理，已保留 ${ref}：${error}`);
+    });
   }
 }
 
@@ -1716,7 +1998,7 @@ async function verifyAndMergeTask(
     assertTaskNotPaused(taskId, control);
     checkVerification(plan, 'RUNNING', { status: 'VERIFYING', summaryReport: '', mergeCommit: null, conflictInfo: null });
     emitEvent('task_updated', { taskId });
-    const integrationSha = await readBranchCommit(repo, integrationBranch);
+    const integrationSha = await integrationHead(repo.path, integrationBranch);
     for (const subtask of plan.subtasks) {
       assertTaskNotPaused(taskId, control);
       await gitExec(repo.path, ['merge-base', '--is-ancestor', subtask.reviewedSha!, integrationSha]);
@@ -1728,28 +2010,11 @@ async function verifyAndMergeTask(
       assertTaskNotPaused(taskId, control);
       log(taskId, 'info', `第 ${attempt} 次最终验收，目标分支 ${targetBranch}，目标提交 ${targetSha}，集成提交 ${integrationSha}`);
       const result = await publishTaskCandidate(plan, repo, integrationBranch, integrationSha, targetSha, control.controller.signal);
-      assertTaskNotPaused(taskId, control);
-      const publishedSha = result ? await readBranchCommit(repo, targetBranch) : undefined;
-      assertTaskNotPaused(taskId, control);
-      if (!result || publishedSha !== result.candidateSha) {
+      if (!result) {
         log(taskId, 'warn', `验收期间目标分支 ${targetBranch} 已变更，本次候选已失效`);
         continue;
       }
-      const { candidateSha, verification } = result;
-      const summaryReport = [
-        `# 验收报告 — ${taskId} ${plan.task.title}`,
-        '',
-        `- 目标仓库：\`${repo.name}\`（\`${repo.path}\`）`,
-        `- 目标基线：\`${targetBranch}\`，\`${targetSha}\``,
-        `- 集成提交：\`${integrationBranch}\`，\`${integrationSha}\``,
-        `- 本地目标分支已合入候选提交：\`${candidateSha}\``,
-        `- 校验命令：${verification === 'passed' ? `\`${repo.verifyCommand}\` ✅` : '未配置'}`,
-        '',
-        '## 子任务完成清单',
-        ...plan.subtasks.map((s) => `- [x] **${s.id} ${s.title}**（工人：\`${s.workerId}\`，审查提交：\`${s.reviewedSha}\`）`),
-      ].join('\n');
-      checkVerification(plan, 'VERIFYING', { status: 'DONE', mergeCommit: candidateSha, summaryReport });
-      log(taskId, 'info', `本地目标分支 ${targetBranch} 已合入候选提交 ${candidateSha}`);
+      log(taskId, 'info', `本地目标分支 ${targetBranch} 已合入候选提交 ${result.candidateSha}`);
       emitEvent('task_updated', { taskId });
       return;
     }
@@ -1814,7 +2079,7 @@ export const DEFAULT_PLANNER_INSTRUCTION = [
   '方案要求：',
   '1. 先阅读相关源码，说明现状分析与改动设计，不凭空臆造文件或接口。',
   '2. 按依赖关系合理拆分为波次（wave 1, wave 2...），每个子任务明确 ownedPaths 允许修改目录，避免多工人写冲突。',
-  '3. 每个子任务的 prompt 必须是自包含的详细任务说明书，包含验收与编译要求。',
+  '3. 每个子任务必须有完整的 prompt 和可复核的 acceptance。kind 取 implement（开发）、review（只读审查）或 verify（只读验证，需要配置仓库验收命令）。开发必须列出 ownedPaths，可用 requiredPaths 指定必须变更的文件。审查和验证均有否决权，应放在所依赖的开发波次之后。',
   '4. 严格按工人权限分工：凡需要新增或修改代码、测试、文档的子任务（ownedPaths 非空），必须指派给 workspace-write 权限的工人，严禁指派给 read-only 工人；read-only 工人（如 codex-reviewer）仅可用于纯代码审查或只读验收节点（此时 ownedPaths 必须为 []）。',
 ].join('\n');
 
@@ -1824,16 +2089,13 @@ async function runCliPlannerInner(taskId: string, workerId: string, override?: M
     return;
   }
   const repo = store.getRepo(task.repoId);
-  const worker = getEnabledWorker(workerId);
-  if (!repo || !worker) {
-    log(taskId, 'error', `无法启动规划器：仓库或工人 (${workerId}) 不可用`);
-    return;
-  }
+  if (!repo) throw new ProposalStoreError('找不到规划任务所属仓库', 404);
 
   if (task.status === 'RUNNING' || task.status === 'VERIFYING') {
     throw new ProposalStoreError('任务正在执行，无法启动规划', 409);
   }
   // 初次规划显示进度；重新规划保留原有审批或暂停状态，失败时仍可从原方案继续。
+  assertDeliverySettled(task);
   const firstPlan = task.status === 'NEW';
   const expected = { ...task };
   if (firstPlan) {
@@ -1843,12 +2105,21 @@ async function runCliPlannerInner(taskId: string, workerId: string, override?: M
     expected.status = 'PLANNING';
     emitEvent('task_updated', { taskId });
   }
-  log(taskId, 'info', `已调用 ${worker.id}（只读模式，${modelDescription(worker, override)}）生成技术方案...`, null, worker.id);
-
   try {
-    await collectCliProposal(expected, repo, worker, override);
+    const slot = waitForWorker(workerId);
+    if (slot.queued) log(taskId, 'info', `规划已排队，等待工人 ${workerId} 的执行名额`, null, workerId);
+    const release = await slot.ready;
+    let proposal;
+    try {
+      if (!plannerStillCurrent(expected)) return;
+      proposal = await withPlanningWorkspace(taskId, repo, resolveTaskTargetBranch(task, repo),
+        (cwd, targetSha) => collectCliProposal(expected, repo, workerId, cwd, targetSha, override));
+    } finally {
+      release();
+    }
+    if (proposal && plannerStillCurrent(expected)) await publishCliProposal(expected, repo, proposal);
   } finally {
-    if (firstPlan) {
+    if (expected.status === 'PLANNING') {
       const restored = db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND proposal_version = ?')
         .run('NEW', nowIso(), taskId, expected.status, expected.proposalVersion);
       if (restored.changes) emitEvent('task_updated', { taskId });
@@ -1856,45 +2127,59 @@ async function runCliPlannerInner(taskId: string, workerId: string, override?: M
   }
 }
 
-async function collectCliProposal(task: TaskRecord, repo: RepoRecord, worker: WorkerProfile, override?: ModelConfig): Promise<void> {
+function plannerStillCurrent(task: TaskRecord): boolean {
+  const latest = store.getTask(task.id);
+  if (latest && latest.status === task.status && latest.proposalVersion === task.proposalVersion) return true;
+  if (latest) log(task.id, 'info', '任务状态或方案已更新，已忽略本轮规划结果');
+  return false;
+}
+
+async function collectCliProposal(
+  task: TaskRecord, repo: RepoRecord, workerId: string, cwd: string, targetSha: string | null, override?: ModelConfig,
+) {
   const taskId = task.id;
+  const snapshot = await readApprovalSnapshot(task, repo, targetSha);
+  const attachments = await getAttachmentContext(taskId);
+  if (!plannerStillCurrent(task)) return;
+  const worker = requireSubtaskWorker(workerId);
   const workersList = store
     .listWorkers()
-    .filter((w) => w.status !== 'DISABLED')
+    .filter((w) => w.status === 'AVAILABLE')
     .map((w) => `- ${w.id} (${w.engine}, ${w.permission}): ${w.name}`)
     .join('\n');
 
-  const attachments = await getAttachmentContext(taskId);
   const customInstruction = store.getSetting('plannerPrompt')?.trim();
   const plannerInstruction = customInstruction || DEFAULT_PLANNER_INSTRUCTION;
   const plannerPrompt = [
     plannerInstruction,
     `目标仓库：${repo.name}（目标分支：${resolveTaskTargetBranch(task, repo)}）`,
+    targetSha ? `当前工作树已固定到目标提交 ${targetSha}，请以当前目录为准进行只读规划。` : '',
     `需求标题：${task.title}`,
     `需求详情：\n${task.requirement}`,
     attachments.prompt,
     task.approvalComment ? `\n用户上次打回意见：\n${task.approvalComment}` : '',
     `\n当前可用工人列表：\n${workersList}`,
     `\n请在回答末尾严格附带一个 \`\`\`json 代码块，格式为：`,
-    `{"subtasks":[{"title":"...","wave":1,"workerId":"codex-main","ownedPaths":["server/src/..."],"prompt":"详细任务说明书"}]}`,
+    `{"subtasks":[{"title":"...","wave":1,"workerId":"codex-main","kind":"implement","ownedPaths":["server/src/..."],"prompt":"详细任务说明书","acceptance":"验收条件"}]}`,
   ].join('\n');
 
+  log(taskId, 'info', `已调用 ${worker.id}（只读模式，${modelDescription(worker, override)}）生成技术方案${targetSha ? '，基线 ' + targetSha : ''}`, null, worker.id);
   const res = await runRecordedWorker(taskId, null, 'planner', {
     worker,
     modelOverride: override?.model, reasoningEffortOverride: override?.reasoningEffort,
-    cwd: repo.path,
+    cwd,
     prompt: plannerPrompt,
     imagePaths: attachments.imagePaths,
     permissionOverride: 'read-only',
     onLog: (lvl, line) => log(taskId, lvl, line, null, worker.id),
   });
 
-  const latest = store.getTask(taskId);
-  if (!latest || latest.status !== task.status || latest.proposalVersion !== task.proposalVersion) {
-    if (latest) log(taskId, 'info', '任务状态或方案已更新，已忽略本轮规划结果');
-    return;
-  }
+  return { res, snapshot };
+}
 
+async function publishCliProposal(
+  task: TaskRecord, repo: RepoRecord, { res, snapshot }: { res: RunCliResult; snapshot: ApprovalSnapshot },
+) {
   if (res.exitCode !== 0) {
     throw new Error(`规划器执行失败，退出码为 ${res.exitCode}`);
   }
@@ -1911,7 +2196,8 @@ async function collectCliProposal(task: TaskRecord, repo: RepoRecord, worker: Wo
   } catch {
     throw new Error('规划输出中的子任务清单不是有效的 JSON');
   }
-  await publishTaskProposal(task, output, parsed?.subtasks, '规划器');
+  await validateTargetSha({ ...task, approvalSnapshot: snapshot }, repo);
+  await publishTaskProposal(task, output, parsed?.subtasks, '规划器', snapshot);
 }
 
 async function readIntegrationBinding(repoPath: string, branchName: string): Promise<RoundBranch> {

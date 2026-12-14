@@ -270,7 +270,13 @@ export class SiyuanClient {
   ): Promise<PushedDoc> {
     const sections = ['# ' + task.id + ' ' + task.title.replace(/[\r\n]+/g, ' '), '## 需求\n\n' + task.requirement];
     if (task.proposalMarkdown) sections.push('## 方案\n\n' + task.proposalMarkdown);
-    if (task.summaryReport) sections.push('## 验收报告\n\n' + task.summaryReport);
+    if (task.status === 'DONE' && task.approvalSnapshot === null) {
+      sections.push('## 历史交付\n\n此任务完成于旧流程，缺少新版验收证据。');
+    }
+    if (task.summaryReport) {
+      const title = task.status === 'DONE' ? '验收报告' : '执行状态（' + task.status + '）';
+      sections.push('## ' + title + '\n\n' + task.summaryReport);
+    }
     const markdown = sections.join('\n\n');
     const cleanTitle = task.title.replace(/\s+/g, ' ').replace(/[\\/:*?"<>|\p{Cc}\p{Cs}]/gu, '').trim();
     const safeTitle = Array.from(cleanTitle).slice(0, 40).join('').replace(/[. ]+$/, '') || '未命名任务';

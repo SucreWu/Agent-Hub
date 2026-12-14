@@ -1002,6 +1002,9 @@ textarea { resize: vertical; }
 .run-log-raw-header { color: var(--accent); }
 .proposal-content, .detail-stack, .control-stack { display: flex; flex-direction: column; gap: 15px; }
 .control-stack { gap: 8px; }
+.approval-snapshot { display: grid; gap: 5px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; color: var(--text-soft); }
+.approval-snapshot label { display: flex; align-items: flex-start; gap: 6px; color: var(--text); cursor: pointer; }
+.approval-snapshot input[type="checkbox"] { width: auto; margin: 3px 0 0; flex: none; }
 .content-label { margin-bottom: 6px; color: var(--text-soft); font-size: 12px; font-weight: 600; }
 
 .pre-box, .run-log-list {

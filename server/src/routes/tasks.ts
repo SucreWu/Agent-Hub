@@ -1,14 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
+import { actionCards, activeActionReceipts } from '../supervisorActions.js';
 import { DATA_DIR, ProposalStoreError, RepoStoreError, store } from '../db.js';
+import { assertDeliverySettled, hasPendingDelivery } from '../deliveryJournal.js';
+import { latestVerification } from '../waveEvidence.js';
+import { validateApprovalInput, validateTargetSha } from '../approvalSnapshot.js';
 import { ensureLocalBranch, isGitRepository, listLocalBranches } from '../git.js';
 import {
   ChatRequestError, ConflictRequestError, assertSupervisorChatIdle, chatWithSupervisor, cleanupPreviousExecution,
   deleteSupervisorChatSession, deliverSupervisorChat, dispatchSupervisorAction, hasActiveExecution, hasActivePlannerRun,
   hasActiveTaskRun, isTaskPausing, listSupervisorChatSessions, pauseAllRunningTasks, pauseRunningTask,
   publishTaskProposal, resolveConflictWithCli, resumeAllPausedTasks, resumeApprovedTask,
-  runApprovedTask, runCliPlanner, startCliPlanner, supervisorChatSnapshot, withSupervisorAction,
+  runApprovedTask, runCliPlanner, startCliPlanner, supervisorChatSnapshot, withSupervisorAction, resumeSupervisorAction,
 } from '../orchestrator.js';
 import { isObject, SiyuanError } from '../siyuan.js';
 import { publicChatMessage, type DeliveryChatInput } from '../supervisorChat.js';
@@ -111,9 +115,10 @@ export function registerTaskBaseRoutes(app: FastifyInstance): void {
     if (!repo) throw new CreateInputError('repoId 指定的仓库不存在');
     const title = readNonBlank(body.title, 'title');
     const {
-      requirement, architectDriver = 'antigravity', siyuanNotebookId, targetBranch, createBranchIfMissing,
+      requirement, architectDriver = 'antigravity', deferPlanning = false, siyuanNotebookId, targetBranch, createBranchIfMissing,
     } = body;
     if (typeof requirement !== 'string') throw new CreateInputError('requirement 必须是字符串，可以为空');
+    if (typeof deferPlanning !== 'boolean') throw new CreateInputError('deferPlanning 必须是布尔值');
     if (typeof architectDriver !== 'string' || !architectDriver.trim() ||
         (architectDriver !== 'antigravity' && architectDriver !== 'manual' && !store.getWorker(architectDriver))) {
       throw new CreateInputError('architectDriver 必须是 antigravity、manual 或已注册工人 ID');
@@ -146,7 +151,7 @@ export function registerTaskBaseRoutes(app: FastifyInstance): void {
     }
     emitTaskUpdated(task.id);
     const plannerWorkerId = resolveAutoPlannerWorker(task.architectDriver);
-    if (plannerWorkerId && store.getWorker(plannerWorkerId)?.status === 'AVAILABLE') {
+    if (!deferPlanning && plannerWorkerId && store.getWorker(plannerWorkerId)?.status === 'AVAILABLE') {
       void runCliPlanner(task.id, plannerWorkerId);
       return store.getTask(task.id) ?? task;
     }
@@ -164,6 +169,9 @@ export function registerTaskBaseRoutes(app: FastifyInstance): void {
       subtasks: store.listSubtasks(id).map(publicSubtask),
       logs: store.listLogs(id, 400),
       plannerRunning: hasActivePlannerRun(id),
+      deliveryPending: hasPendingDelivery(task),
+      verification: latestVerification(task),
+      actionReceipts: activeActionReceipts(task),
       pausing: isTaskPausing(id),
     };
   });
@@ -192,7 +200,8 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
     if (!store.getTask(id)) {
       return reply.code(404).send({ error: '找不到任务' });
     }
-    return store.listMessages(id).map((message) => publicChatMessage(withSupervisorAction(message)));
+    const cards = actionCards(id);
+    return store.listMessages(id).map((message) => publicChatMessage(withSupervisorAction(message, undefined, cards)));
   });
 
   app.get<{ Params: { id: string } }>('/api/tasks/:id/chat-sessions', async (req, reply) => {
@@ -231,14 +240,21 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
 
   app.post<{ Params: { id: string }; Body: unknown }>('/api/tasks/:id/actions', async (req, reply) => {
     try {
-      await dispatchSupervisorAction(req.params.id, req.body);
-      return { ok: true };
+      const receipt = await dispatchSupervisorAction(req.params.id, req.body, true);
+      return { ok: true, receipt };
     } catch (err) {
       if (err instanceof ChatRequestError) {
         return reply.code(err.statusCode).send({ error: err.message });
       }
       throw err;
     }
+  });
+
+  app.post<{ Params: { id: string; actionId: string } }>('/api/tasks/:id/actions/:actionId/resume', async (req) => {
+    const token = isObject(req.body) ? req.body.token : undefined;
+    if (typeof token !== 'string' || !token.trim()) throw new ProposalStoreError('请携带原始排队凭据', 409);
+    const receipt = await resumeSupervisorAction(req.params.id, req.params.actionId, token);
+    return { ok: true, receipt };
   });
 
   app.post<{ Params: { id: string } }>('/api/tasks/:id/resolve-conflict', {
@@ -270,7 +286,10 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
       return reply.code(409).send({ error: '任务正在执行，请在本轮结束后提交方案' });
     }
     assertSupervisorChatIdle(id);
-    const body = (req.body ?? {}) as { proposalMarkdown: string; subtasks: ProposalSubtaskInput[] };
+    const body = (req.body ?? {}) as { proposalVersion?: number; proposalMarkdown: string; subtasks: ProposalSubtaskInput[] };
+    if (body.proposalVersion !== task.proposalVersion && !(task.proposalVersion === 0 && body.proposalVersion === undefined)) {
+      throw new ProposalStoreError('方案已变更或缺少版本，请刷新后携带原方案版本重新提交', 409);
+    }
     const result = await publishTaskProposal(task, body.proposalMarkdown, body.subtasks, '架构师');
     return { ...result, subtasks: result.subtasks.map(publicSubtask) };
   });
@@ -308,6 +327,18 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
     assertSupervisorChatIdle(id);
     const version = requestedProposalVersion(req.body);
     const comment = isObject(req.body) && typeof req.body.comment === 'string' ? req.body.comment : '';
+    if (task.status !== 'PENDING_APPROVAL' || task.proposalVersion !== version) {
+      throw new ProposalStoreError('方案版本或任务状态已变更，请刷新后重试', 409);
+    }
+    const repo = store.getRepo(task.repoId);
+    if (!repo) throw new ProposalStoreError('找不到任务所属仓库', 404);
+    await validateTargetSha(task, repo);
+    // 读取 Git 期间监工可能开始对话，附件和配置也可能发生变更。
+    assertSupervisorChatIdle(id);
+    validateApprovalInput(task);
+    if (!task.approvalSnapshot?.verifyCommand && (!isObject(req.body) || req.body.allowUnverified !== true)) {
+      throw new ProposalStoreError('本版未配置验收命令，请明确确认允许无命令自动合入', 409);
+    }
     const approved = store.approveProposal(id, version, comment);
     store.appendLog(id, 'info', `方案已批准${comment ? `（备注：${comment}）` : ''}，开始自动派活`);
     emitTaskUpdated(id);
@@ -322,8 +353,8 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
     if (!task) {
       return reply.code(404).send({ error: '找不到任务' });
     }
-    if (hasActiveTaskRun(id)) {
-      return reply.code(409).send({ error: '任务正在执行，请在本轮结束后打回方案' });
+    if (hasActiveExecution(id)) {
+      return reply.code(409).send({ error: '任务正在执行或规划，请在本轮结束后打回方案' });
     }
     assertSupervisorChatIdle(id);
     const version = requestedProposalVersion(req.body);
@@ -374,6 +405,7 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
     if (task.status === 'RUNNING' || task.status === 'PLANNING' || task.status === 'VERIFYING' || hasActiveExecution(id)) {
       return reply.code(409).send({ error: '任务正在运行或规划中，无法清空方案' });
     }
+    assertDeliverySettled(task);
     assertSupervisorChatIdle(id);
     const { task: updated, previous } = store.resetProposal(id, {
       expectedVersion: task.proposalVersion, expectedStatus: task.status,
@@ -400,6 +432,7 @@ export function registerTaskActionRoutes(app: FastifyInstance): void {
     if (task.status === 'RUNNING' || task.status === 'PLANNING' || task.status === 'VERIFYING' || hasActiveExecution(id)) {
       return reply.code(409).send({ error: '任务正在运行或规划中，请等暂停或结束后再删除' });
     }
+    assertDeliverySettled(task);
     assertSupervisorChatIdle(id);
     const previous = store.deleteTaskWithResources(id, { expectedVersion: task.proposalVersion, expectedStatus: task.status });
     if (!previous) return reply.code(404).send({ error: '任务不存在' });

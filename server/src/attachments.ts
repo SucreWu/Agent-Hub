@@ -4,7 +4,7 @@ import { copyFile, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promis
 import path from 'node:path';
 import { finished, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { DATA_DIR, store } from './db.js';
+import { assertAttachmentEditable, DATA_DIR, store } from './db.js';
 import type { ChatAttachmentMetadata, TaskAttachment } from './types.js';
 
 export const MAX_ATTACHMENT_SIZE_MB = 64;
@@ -382,6 +382,7 @@ setInterval(() => {
 }, TEMP_CLEANUP_INTERVAL).unref();
 
 export function deleteAttachment(attachment: TaskAttachment): void {
+  assertAttachmentEditable(attachment.taskId);
   const { id, filePath } = attachment;
   const stagedPath = filePath + '.deleting';
   try {

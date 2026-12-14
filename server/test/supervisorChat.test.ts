@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { codexTestWorker } from './codexWorker.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -17,6 +18,7 @@ const oldDataDir = process.env.AGENT_HUB_DATA_DIR;
 process.env.AGENT_HUB_DATA_DIR = sandbox;
 const { db, store } = await import('../src/db.js');
 const { ChatRequestError, SupervisorChat, publicChatMessage } = await import('../src/supervisorChat.js');
+const { requestWorkerSlot } = await import('../src/workerSlots.js');
 const serverEntry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const sockets = new Set<WebSocket>();
 const action = {
@@ -74,7 +76,7 @@ input.on('line', (line) => {
   }
   if (method === 'turn/start') {
     label = params.input[0].text.match(/试题：([^\n]+)/)?.[1] ?? '仅附件';
-    trace({ label, threadId, turnId, cwd: params.cwd, input: params.input, method });
+    trace({ label, threadId, turnId, cwd: params.cwd, input: params.input, method, sandbox: params.sandboxPolicy });
     reply(id, { turn: { id: turnId } });
     delta('首段 ' + label + '。');
     if (label.startsWith('等待')) afterRelease(label, finish);
@@ -357,11 +359,14 @@ test('会话按目标隔离，领取时重新检查工人和工作树', { timeou
   await queue(task, '工人不可用', '工人失效', { workerId: '另一个工人' });
   await queue(task, '子任务甲', '读取子任务甲', { subtaskId: subtask.id });
   await queue(task, '子任务乙', '读取子任务乙', { subtaskId: subtask.id });
+  await until(async () => (await read(task, '/chat')).activeTurn?.steer === 'ready');
   await queue(other, '另一任务', '读取另一任务');
-  await waitStatus(other, '另一任务', 'completed');
+  await until(async () => (await read(other, '/chat')).activeTurn?.steer === 'starting');
+  assert.equal((await trace()).some((row) => row.label === '读取另一任务'), false);
   store.updateWorkerStatus('另一个工人', 'DISABLED', null, null);
   await rm(missing, { recursive: true });
   await allow('等待固定目标');
+  await waitStatus(other, '另一任务', 'completed');
   await waitStatus(task, '缺工作树', 'failed');
   await waitStatus(task, '工人不可用', 'failed');
   await waitStatus(task, '子任务乙', 'completed');
@@ -452,6 +457,30 @@ test('聊天附件只在同任务绑定和访问，栅格预览、草稿删除�
   assert.equal(await (await fetch(origin + '/api/attachments/' + saved.id)).text(), '老资料');
 });
 
+test('只读节点与封存成果拒绝原地续聊，可写工人的监工咨询使用只读沙箱', async () => {
+  const task = newTask();
+  const workerId = store.upsertWorker(codexTestWorker('可写监工')).id;
+  const sites = store.replaceSubtasks(task, [
+    { title: '代码审查', prompt: '检查', workerId, kind: 'review', ownedPaths: [] },
+    { title: '执行验证', prompt: '验证', workerId, kind: 'verify', ownedPaths: [] },
+    { title: '已封存的修改', prompt: '完成修改', workerId, kind: 'implement', ownedPaths: ['result.txt'] },
+  ]);
+  for (const site of sites) {
+    store.updateSubtask(site.id, {
+      status: site.kind === 'implement' ? 'DONE' : 'FAILED', sessionId: '开发会话', worktreePath: repoDir,
+    });
+    const resume = await post(task, '/chat', { mode: 'subtask_resume', subtaskId: site.id, message: '继续执行' });
+    assert.equal(resume.status, 409);
+    assert.match((await resume.json()).error, /只读监工咨询/);
+  }
+  assert.deepEqual(store.listMessages(task), []);
+  const ask = await post(task, '/chat', { workerId, subtaskId: sites[0].id, message: '试题：只读咨询' });
+  assert.equal(ask.status, 200);
+  const turn = (await trace()).find((entry) => entry.label === '只读咨询');
+  assert.deepEqual(turn.sandbox, { type: 'readOnly', networkAccess: false });
+  assert.notEqual(turn.threadId, '开发会话');
+});
+
 test('旧问答接收最终消息，子任务续接保持原 CLI 与回写契约', { timeout: 20_000 }, async () => {
   const task = newTask();
   const response = await post(task, '/chat', { message: '试题：旧问答', mode: 'diagnose' });
@@ -460,7 +489,11 @@ test('旧问答接收最终消息，子任务续接保持原 CLI 与回写契约
   assert.equal(final.role, 'assistant');
   assert.equal(final.requestId, undefined);
   assert.equal(final.delivery, undefined);
-  assert.deepEqual(final.action, action);
+  const { binding, receipt, ...offered } = final.action;
+  assert.deepEqual(offered, action);
+  assert.equal(receipt.status, 'offered');
+  assert.equal(binding.proposalVersion, store.getTask(task)!.proposalVersion);
+  assert.deepEqual((await read(task, '/messages')).at(-1).action.binding, binding);
   assert.equal((await read(task, '/chat-sessions'))[0].workerId, 'codex-reviewer');
   assert.equal((await fetch(api(task, '/chat-sessions/codex-reviewer'), { method: 'DELETE' })).status, 200);
   assert.deepEqual(await read(task, '/chat-sessions'), []);
@@ -468,7 +501,8 @@ test('旧问答接收最终消息，子任务续接保持原 CLI 与回写契约
   assert.equal(failed.status, 502);
   assert.equal((await read(task, '/messages')).at(-1).action, undefined);
 
-  const [subtask] = store.replaceSubtasks(task, [{ title: '续接子任务', prompt: '修改', workerId: 'codex-reviewer' }]);
+  const workerId = store.upsertWorker(codexTestWorker('续接开发工人')).id;
+  const [subtask] = store.replaceSubtasks(task, [{ title: '续接子任务', prompt: '修改', workerId, ownedPaths: ['result.txt'] }]);
   await writeFile(path.join(repoDir, 'exec'), String.raw`
     const { existsSync, writeFileSync } = require('node:fs');
     const { join } = require('node:path');
@@ -506,7 +540,70 @@ test('旧问答接收最终消息，子任务续接保持原 CLI 与回写契约
   await waitStatus(task, '续接后咨询', 'completed');
 });
 
-test('只支持排队的适配器拒绝追加且不入队', { timeout: 10_000 }, async () => {
+test('无原生沙箱的监工只接收仓库或子任务现场副本，异常启动也清理副本', async () => {
+  const task = newTask();
+  const worker = store.upsertWorker({
+    ...store.getWorker('codex-reviewer')!, id: 'kimi-site', engine: 'kimi', commandPath: process.execPath,
+  });
+  const [site] = store.replaceSubtasks(task, [{ title: '修改', workerId: worker.id, prompt: '检查', ownedPaths: [] }]);
+  const worktree = path.join(sandbox, '待诊断的工作树');
+  const external = path.join(sandbox, '无关目录');
+  await mkdir(worktree);
+  await mkdir(external);
+  await writeFile(path.join(external, '无关文件'), '不应复制');
+  await writeFile(path.join(repoDir, '现场.txt'), '仓库文件');
+  await writeFile(path.join(worktree, '现场.txt'), '未提交的修改');
+  await writeFile(path.join(worktree, '.git'), '外部 Git 元数据');
+  await writeFile(path.join(worktree, '.env.local'), '模拟敏感配置');
+  await writeFile(path.join(worktree, 'credentials.json'), '{}');
+  await symlink(external, path.join(worktree, '链接'), process.platform === 'win32' ? 'junction' : 'dir');
+  store.updateSubtask(site.id, { worktreePath: worktree });
+  let copy = '';
+  let fail = false;
+  const runtime = new SupervisorChat({
+    blocked: () => false, emit: () => {}, finalMessage: publicChatMessage, log: () => {},
+    prepare: (message) => ({
+      worker, cwd: message.subtaskId ? store.getSubtask(message.subtaskId)!.worktreePath! : repoDir,
+      prompt: '诊断', onText: () => {},
+    }),
+    start: ({ cwd, prompt }) => {
+      copy = cwd;
+      assert.match(prompt, /现场文件副本/);
+      assert.notEqual(cwd, repoDir);
+      assert.notEqual(cwd, worktree);
+      for (const name of ['.git', '.env.local', 'credentials.json', '链接']) assert.equal(existsSync(path.join(cwd, name)), false);
+      const file = path.join(cwd, '现场.txt');
+      const finalMessage = readFileSync(file, 'utf8');
+      writeFileSync(file, '模拟修改');
+      if (fail) throw new Error('模拟启动失败');
+      return {
+        appendMode: 'queue_only', getActiveTurn: () => ({ sessionId: null, turnId: null }),
+        append: async () => { throw new Error('不支持追加'); }, dispose: async () => {},
+        result: Promise.resolve({ exitCode: 0, sessionId: null, finalMessage }),
+      };
+    },
+  });
+  const ask = (requestId: string, subtaskId: string | null) => runtime.waitForReply(task, {
+    requestId, subtaskId, workerId: worker.id, mode: 'diagnose', content: '检查', deliveryMode: 'immediate',
+  });
+  assert.equal((await ask('检查仓库', null)).content, '仓库文件');
+  assert.equal(existsSync(copy), false);
+  const repoCopy = copy;
+  assert.equal((await ask('检查工作树', site.id)).content, '未提交的修改');
+  assert.notEqual(copy, repoCopy);
+  assert.equal(existsSync(copy), false);
+  const worktreeCopy = copy;
+  await writeFile(path.join(worktree, '现场.txt'), '第二轮的新修改');
+  assert.equal((await ask('再次检查工作树', site.id)).content, '第二轮的新修改');
+  assert.equal(copy, worktreeCopy);
+  fail = true;
+  await assert.rejects(ask('异常清理', site.id), /模拟启动失败/);
+  assert.equal(existsSync(copy), false);
+  assert.equal(await readFile(path.join(repoDir, '现场.txt'), 'utf8'), '仓库文件');
+  assert.equal(await readFile(path.join(worktree, '现场.txt'), 'utf8'), '第二轮的新修改');
+});
+
+test('监工等待同一工人名额，取得名额后只支持排队的适配器拒绝追加且不入队', { timeout: 10_000 }, async () => {
   const task = newTask();
   const worker = store.upsertWorker({
     ...store.getWorker('codex-reviewer')!, id: 'kimi-coder', engine: 'kimi', commandPath: process.execPath,
@@ -525,9 +622,16 @@ test('只支持排队的适配器拒绝追加且不入队', { timeout: 10_000 },
       result, dispose: async () => {},
     }),
   });
+  const release = await requestWorkerSlot(worker.id, () => 1).ready;
   const { message } = runtime.enqueue(task, {
     requestId: '排队工人', subtaskId: null, workerId: worker.id, mode: 'diagnose', content: '检查', deliveryMode: 'queue',
   });
+  try {
+    await until(() => Boolean(runtime.snapshot(task).activeTurn));
+    assert.equal(runtime.snapshot(task).activeTurn?.steer, 'starting');
+  } finally {
+    release();
+  }
   await until(() => runtime.snapshot(task).activeTurn?.steer === 'queue_only');
   await assert.rejects(runtime.steer(task, {
     delivery: 'steer', requestId: '不支持追加', message: '补充内容', expectedTurnId: message.turnId,
@@ -535,4 +639,7 @@ test('只支持排队的适配器拒绝追加且不入队', { timeout: 10_000 },
   assert.equal(store.getMessageByRequestId(task, '不支持追加'), null);
   finish({ exitCode: 0, sessionId: '只读会话', finalMessage: '完成' });
   await until(() => store.getMessageByRequestId(task, '排队工人')?.deliveryStatus === 'completed');
+  const next = requestWorkerSlot(worker.id, () => 1);
+  assert.equal(next.queued, false);
+  (await next.ready)();
 });

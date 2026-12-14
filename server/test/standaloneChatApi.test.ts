@@ -282,7 +282,11 @@ test('共享工人名额按顺序交接，排队停止不启动 CLI，运行停�
   assert.equal(first.status, 'queued');
   assert.equal((await snapshot(sessionUrl(sessionC))).turns.items[0].status, 'queued');
   assert.equal(await trace('hold-tree'), undefined);
-  assert.equal((await post(`${sessionUrl(sessionA)}/turns`, input('同会话第二轮'))).status, 409);
+  const second = await send(sessionA, input('第二轮'));
+  assert.equal(second.status, 'queued');
+  assert.equal(second.startedAt, null);
+  await json<Turn>(await post(`${turnUrl(second)}/stop`, {}), 200);
+  assertDone(await events(second), 'cancelled');
   const queuedStop = await json<Turn>(await post(`${turnUrl(cancelled)}/stop`, {}), 200);
   assert.equal(queuedStop.startedAt, null);
   assertDone(await events(cancelled), 'cancelled');

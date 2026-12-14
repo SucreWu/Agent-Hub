@@ -1,26 +1,33 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent } from 'react';
 import {
-  api, ApiError, chatAttachmentUrl, deleteChatAttachment, deleteChatSession, deliverChat,
+  api, ApiError, chatAttachmentUrl, createIdempotencyKey, deleteChatAttachment, deleteChatSession, deliverChat,
   formatFileSize, getChatHistory, getChatSessions, getChatSnapshot, uploadChatAttachment,
   type ChatCursor, type ChatSession, type ChatSnapshot, type ChatTurn, type TaskAttachment,
   type CliModelCatalog, type ModelConfig, type TaskMessage, type WorkerProfile,
 } from './api';
 import { ModelControls } from './ModelControls';
 import type { ChatEvent, HubConnection } from './useHubEvents';
-import type { ProposalSubtaskInput } from '../../server/src/types';
+import type { ActionBinding, ActionReceipt, ProposalSubtaskInput } from '../../server/src/types';
 
 type SessionMode = 'resume' | 'fresh';
 
 export type ReassignAction = { type: 'reassign_subtask'; subtaskId: string; targetWorkerId: string; instruction?: string };
 export type ReassignSource = 'reassign-panel' | `reassign-card:${string}`;
 
-type SupervisorAction =
+type SupervisorAction = (
   | { type: 'rework_subtask'; subtaskId: string; instruction: string; sessionMode: SessionMode }
   | ReassignAction
-  | { type: 'update_proposal'; proposalMarkdown: string; subtasks?: ProposalSubtaskInput[] };
+  | { type: 'update_proposal'; proposalMarkdown: string; subtasks?: ProposalSubtaskInput[] }
+) & { binding?: ActionBinding; receipt?: ActionReceipt };
+
+interface ActionContext {
+  task: { id: string; proposalVersion: number; executionRunId?: string | null; updatedAt: string };
+  subtasks: { id: string; executionId?: string | null; updatedAt?: string }[];
+  actionReceipts?: ActionReceipt[];
+}
 
 type ActionSource = number | 'direct' | ReassignSource;
-export type ActionFeedback = { sent: true } | { sent: false; error: string };
+export type ActionFeedback = { sent: true; receipt?: ActionReceipt } | { sent: false; error: string };
 
 type ActiveTurn = NonNullable<ChatSnapshot['activeTurn']>;
 type ChatInput = Parameters<typeof deliverChat>[1];
@@ -196,11 +203,11 @@ function readSupervisorAction(value: unknown): SupervisorAction | undefined {
     return Array.isArray(subtasks) && subtasks.length > 0 && subtasks.every(isProposalSubtask)
       ? { type, proposalMarkdown, subtasks } : { type, proposalMarkdown };
   }
-  if (!hasText(subtaskId) || !hasText(instruction)) return;
-  if (type === 'rework_subtask') {
+  if (!hasText(subtaskId)) return;
+  if (type === 'rework_subtask' && hasText(instruction)) {
     return { type, subtaskId: subtaskId.trim(), instruction, sessionMode: sessionMode === 'fresh' ? 'fresh' : 'resume' };
   }
-  if (type === 'reassign_subtask' && hasText(targetWorkerId)) {
+  if (type === 'reassign_subtask' && hasText(targetWorkerId) && (instruction === undefined || typeof instruction === 'string')) {
     return { type, subtaskId: subtaskId.trim(), targetWorkerId: targetWorkerId.trim(), instruction };
   }
 }
@@ -224,16 +231,29 @@ function splitMessage(message: TaskMessage): { text: string; action?: Supervisor
       return { text, action };
     }
   }
+  // 仅使用服务端消息元数据的凭据，历史围栏中的内容只供阅读。
+  const metadata = message.action as Partial<Pick<SupervisorAction, 'binding' | 'receipt'>> | undefined;
+  if (action && metadata?.binding) action = { ...action, binding: metadata.binding, receipt: metadata.receipt };
   return action ? { text: block ? text.slice(0, block.index).trimEnd() : text, action } : { text };
 }
 
-export function useTaskChat(taskId: string, chatActive: boolean) {
+export function useTaskChat(taskId: string, chatActive: boolean, context?: ActionContext | null) {
   const [threads, setThreads] = useState<Record<string, ChatThread>>({});
   const pending = useRef(new Set<string>());
+  const manualAttempts = useRef(new Map<string, { signature: string; actionId: string }>());
   const streams = useRef(new Map<string, ChatStream>());
   const uploads = useRef(new Map<string, { removed: boolean }>());
   const attempts = useRef(new Map<string, { signature: string; requestId: string }>());
   const thread = threads[taskId] ?? emptyThread;
+  const actionFeedback = { ...thread.actionFeedback };
+  const receipts = new Map(context?.actionReceipts?.map((item) => [item.actionId, item]));
+  for (const key of Object.keys(actionFeedback) as ActionSource[]) {
+    const feedback = actionFeedback[key];
+    if (!feedback?.sent || !feedback.receipt) continue;
+    const latest = receipts.get(feedback.receipt.actionId);
+    if (latest) actionFeedback[key] = latest.status === 'failed' || latest.status === 'interrupted'
+      ? { sent: false, error: latest.detail } : { sent: true, receipt: latest };
+  }
   const busy = Boolean(thread.sending || thread.pendingReceipt || thread.activeTurn?.status === 'running' || thread.queue.length ||
     thread.pendingAction !== null || thread.resettingSession);
   const lastMessageId = thread.messages.at(-1)?.id;
@@ -494,12 +514,30 @@ export function useTaskChat(taskId: string, chatActive: boolean) {
     }));
     let feedback: ActionFeedback;
     try {
-      await api<{ ok: true }>(`/api/tasks/${encodeURIComponent(taskId)}/actions`, {
+      const { binding: original, receipt: _receipt, ...command } = action;
+      let binding = original;
+      if (typeof source !== 'number' && command.type !== 'update_proposal') {
+        const target = context?.subtasks.find((item) => item.id === command.subtaskId);
+        if (!context || context.task.id !== taskId || !target?.executionId || !target.updatedAt || !context.task.executionRunId) {
+          throw new Error('缺少当前执行现场，请刷新后重试');
+        }
+        const { proposalVersion, executionRunId } = context.task;
+        const current = { proposalVersion, executionRunId, executionId: target.executionId, revision: target.updatedAt };
+        const signature = JSON.stringify([command, current]);
+        const prior = manualAttempts.current.get(taskId);
+        const actionId = prior?.signature === signature ? prior.actionId : 'manual-' + createIdempotencyKey();
+        manualAttempts.current.set(taskId, { signature, actionId });
+        binding = { actionId, ...current };
+      }
+      if (!binding) throw new Error('历史指令没有版本凭据，请重新生成');
+      const result = await api<{ ok: true; receipt?: ActionReceipt }>(`/api/tasks/${encodeURIComponent(taskId)}/actions`, {
         method: 'POST',
-        body: JSON.stringify(action),
+        body: JSON.stringify({ ...command, binding }),
       });
-      feedback = { sent: true };
+      manualAttempts.current.delete(taskId);
+      feedback = { sent: true, receipt: result.receipt };
     } catch (error) {
+      if (error instanceof ApiError) manualAttempts.current.delete(taskId);
       feedback = { sent: false, error: `下发失败：${errorMessage(error)}` };
     } finally {
       pending.current.delete(taskId);
@@ -536,7 +574,7 @@ export function useTaskChat(taskId: string, chatActive: boolean) {
   };
 
   return {
-    thread, busy, loadConversation, receiveMessage, receiveChatEvent, enqueueQuestion,
+    thread: { ...thread, actionFeedback }, busy, loadConversation, receiveMessage, receiveChatEvent, enqueueQuestion,
     sendDraft, editDraft, addFiles, removeFile, uploadFile, dispatchAction, resetSession,
   };
 }
@@ -546,6 +584,7 @@ interface TaskChatProps {
   active: boolean;
   connection: HubConnection;
   taskStatus: string;
+  actionContext?: ActionContext;
   thread: ChatThread;
   busy: boolean;
   workers: WorkerProfile[];
@@ -713,7 +752,7 @@ function ActionCard({ action, hasSession, pending, disabled, disabledReason, fee
   const updatesProposal = action.type === 'update_proposal';
   const sessionMode = hasSession ? selectedMode ?? (action.type === 'rework_subtask' ? action.sessionMode : 'resume') : 'fresh';
   const locked = disabled || Boolean(feedback?.sent) || Boolean(disabledReason);
-  const statusText = feedback?.sent ? '✓ 已下发' : pending ? '正在下发…' : disabledReason ?? '';
+  const statusText = pending ? '正在下发…' : feedback?.sent ? feedback.receipt?.detail ?? '已下发' : disabledReason ?? '';
   return (
     <section className="chat-action-card" aria-label="监工调度指令卡">
       <strong>监工调度指令卡</strong>
@@ -734,7 +773,7 @@ function ActionCard({ action, hasSession, pending, disabled, disabledReason, fee
           disabled={locked}
           onClick={() => onConfirm(action.type === 'rework_subtask' ? { ...action, sessionMode } : action)}
         >
-          {feedback?.sent ? '已下发' : '确认下发执行'}
+          {feedback?.sent || action.receipt?.status === 'applied' ? '已受理' : '确认下发执行'}
         </button>
         <span role="status">{statusText}</span>
       </div>
@@ -743,7 +782,7 @@ function ActionCard({ action, hasSession, pending, disabled, disabledReason, fee
 }
 
 export function TaskChat({
-  active, connection, taskStatus, thread, busy, workers, workerId, subtasks, modelCatalog,
+  active, connection, taskStatus, actionContext, thread, busy, workers, workerId, subtasks, modelCatalog,
   onWorkerChange, onDraftChange, onAddFiles, onRemoveFile, onRetryFile, onSend, onAction, onResetSession, onReload,
 }: TaskChatProps) {
   const currentWorker = workers.find((worker) => worker.id === workerId);
@@ -784,6 +823,19 @@ export function TaskChat({
     if (!updatesProposal && targetStatus === 'RUNNING') return '该子任务运行中';
   };
   const directBlockReason = getActionBlockReason('rework_subtask', subtask?.status);
+  const cardBlockReason = (action: SupervisorAction, targetStatus?: string) => {
+    if (action.type === 'update_proposal' && !action.subtasks) return '请补充完整的子任务清单后重新生成方案';
+    const { binding } = action;
+    if (!binding || !actionContext) return '历史指令缺少现场凭据，请重新生成';
+    const current = actionContext.actionReceipts?.find((r) => r.actionId === binding.actionId) ?? action.receipt;
+    if (current && current.status !== 'offered') return current.detail;
+    const target = action.type === 'update_proposal' ? undefined : actionContext.subtasks.find((s) => s.id === action.subtaskId);
+    if (binding.proposalVersion !== actionContext.task.proposalVersion ||
+        binding.executionRunId !== (actionContext.task.executionRunId ?? null) ||
+        binding.executionId !== (target?.executionId ?? null) ||
+        binding.revision !== (target?.updatedAt ?? actionContext.task.updatedAt)) return '指令对应的方案或现场已变更，请重新生成';
+    return getActionBlockReason(action.type, targetStatus);
+  };
   const canSubmit = direct ? !busy && Boolean(directDraft.trim() && subtask) && !directBlockReason
     : !posting && Boolean(workerId) && draftReady;
 
@@ -861,8 +913,7 @@ export function TaskChat({
                   hasSession={Boolean(target?.sessionId)}
                   pending={thread.pendingAction === message.id}
                   disabled={busy}
-                  disabledReason={action.type === 'update_proposal' && !action.subtasks
-                    ? '请补充完整的子任务清单后重新生成方案' : getActionBlockReason(action.type, target?.status)}
+                  disabledReason={cardBlockReason(action, target?.status)}
                   feedback={thread.actionFeedback[message.id]}
                   onConfirm={(confirmedAction) => void onAction(confirmedAction, message.id)}
                 />
@@ -1004,7 +1055,8 @@ export function TaskChat({
         )}
         <div className="chat-submit">
           {direct ? (
-            <span role="status">{thread.pendingAction === 'direct' ? '正在下发…' : directFeedback?.sent ? '已下发返工指令' : directBlockReason}</span>
+            <span role="status">{thread.pendingAction === 'direct' ? '正在下发…' : directFeedback?.sent
+              ? directFeedback.receipt?.detail ?? '已下发返工指令' : directBlockReason}</span>
           ) : (
             <>
               <button className="btn compact" type="button" onClick={() => fileInput.current?.click()}>添加附件</button>

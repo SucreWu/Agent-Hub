@@ -8,7 +8,7 @@ const DEFAULT_PLANNER_PROMPT = [
   '方案要求：',
   '1. 先阅读相关源码，说明现状分析与改动设计，不凭空臆造文件或接口。',
   '2. 按依赖关系合理拆分为波次（wave 1, wave 2...），每个子任务明确 ownedPaths 允许修改目录，避免多工人写冲突。',
-  '3. 每个子任务的 prompt 必须是自包含的详细任务说明书，包含验收与编译要求。',
+  '3. 每个子任务必须有完整的 prompt 和可复核的 acceptance。kind 取 implement（开发）、review（只读审查）或 verify（只读验证，需要配置仓库验收命令）。开发必须列出 ownedPaths，可用 requiredPaths 指定必须变更的文件。审查和验证均有否决权，应放在所依赖的开发波次之后。',
   '4. 严格按工人权限分工：凡需要新增或修改代码、测试、文档的子任务（ownedPaths 非空），必须指派给 workspace-write 权限的工人，严禁指派给 read-only 工人；read-only 工人（如 codex-reviewer）仅可用于纯代码审查或只读验收节点（此时 ownedPaths 必须为 []）。',
 ].join('\n');
 

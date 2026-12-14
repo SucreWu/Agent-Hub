@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import Fastify from 'fastify';
@@ -18,7 +19,7 @@ const previousEnv = {
 process.env.AGENT_HUB_DATA_DIR = path.join(root, 'data');
 process.env.AGENT_HUB_WORKTREES_DIR = worktreesRoot;
 
-const { db, store } = await import('../src/db.js');
+const { db, migrateRepoAndTaskBranchStore, RepoStoreError, store } = await import('../src/db.js');
 const { registerApplication } = await import('../src/application.js');
 const { hubEvents, runApprovedTask } = await import('../src/orchestrator.js');
 const app = Fastify({ logger: false });
@@ -70,6 +71,55 @@ function createTask(repoId: string, options: Record<string, unknown> = {}) {
     payload: { repoId, title: '分支任务', requirement: '验证目标分支', architectDriver: 'manual', ...options },
   });
 }
+
+test('旧任务重复迁移时保留原有数据和已设置的目标分支', (t) => {
+  const legacy = new DatabaseSync(':memory:');
+  t.after(() => legacy.close());
+  legacy.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)');
+  legacy.prepare('INSERT INTO tasks VALUES (?, ?)').run('T-001', '旧任务');
+  for (const target of [null, 'release/旧版本']) {
+    if (target) legacy.prepare('UPDATE tasks SET target_branch = ?').run(target);
+    migrateRepoAndTaskBranchStore(legacy);
+    assert.deepEqual({ ...legacy.prepare('SELECT * FROM tasks').get() }, {
+      id: 'T-001', title: '旧任务', target_branch: target,
+    });
+  }
+});
+
+test('直接写入保留原路径，分支仅在接口建单时填入仓库默认值', () => {
+  const input = { id: 'repo-store', name: ' 仓库 ', path: ' ./mock/../仓库 ', defaultBranch: '  ', verifyCommand: ' npm test ' };
+  for (const field of ['name', 'path']) {
+    assert.throws(() => store.createRepo({ ...input, [field]: ' ' }), new RepoStoreError('请填写仓库名称和本地路径', 400));
+  }
+  const repo = store.createRepo(input);
+  assert.deepEqual(store.getRepo(repo.id), { ...input, name: '仓库', defaultBranch: 'main', verifyCommand: 'npm test', createdAt: repo.createdAt });
+  const task = { repoId: repo.id, title: '分支任务', requirement: '保留空值' };
+  const branches = [[undefined, null], [null, null], ['  ', null], [' release/v2 ', 'release/v2']] as const;
+  for (const [targetBranch, expected] of branches) {
+    const row = store.createTask({ ...task, targetBranch });
+    assert.equal(row.targetBranch, expected);
+    assert.equal(store.getTask(row.id)?.targetBranch, expected);
+  }
+  assert.equal(store.listTasks(repo.id).filter((row) => row.targetBranch === 'release/v2').length, 1);
+  assert.throws(() => store.createTask({ ...task, repoId: '缺失' }), new RepoStoreError('找不到目标仓库', 404));
+});
+
+test('详情和总览隐藏绝对路径，保留工作树在本机恢复所需的原始路径', async () => {
+  const worker = store.upsertWorker(codexTestWorker('path-reader', 'read-only'));
+  const task = store.createTask({ repoId: 'repo-agent-hub', title: '工作树显示', requirement: '' });
+  const [item] = store.replaceSubtasks(task.id, [{ title: '审查', prompt: '检查', workerId: worker.id }]);
+  const site = path.join(worktreesRoot, task.id, item.id);
+  for (const [worktreePath, expected] of [[site, `worktrees/${task.id}/${item.id}`], [path.join(root, '未受管目录'), null]] as const) {
+    store.updateSubtask(item.id, { worktreePath });
+    const detail = await app.inject('/api/tasks/' + task.id);
+    const overview = await app.inject('/api/overview?repoId=' + task.repoId);
+    assert.equal(detail.statusCode, 200, detail.body);
+    assert.equal(overview.statusCode, 200, overview.body);
+    assert.equal(detail.json().subtasks[0].worktreePath, expected);
+    assert.equal(overview.json().tasks.find((row: TaskRecord) => row.id === task.id).subtasks[0].worktreePath, expected);
+    assert.equal(store.getSubtask(item.id)?.worktreePath, worktreePath);
+  }
+});
 
 test('探测单仓和父目录，按归一化路径标记已添加仓库，并限制同源访问', async () => {
   const parent = path.join(root, 'inspect');
@@ -149,7 +199,8 @@ test('并发添加多仓，更新和删除受管仓库，成功变更广播且�
   const replay = await app.inject(change);
   assert.equal(replay.headers['idempotency-replayed'], 'true');
   assert.deepEqual(replay.json(), updated.json());
-  for (const payload of [[], { name: 42 }, { defaultBranch: 'bad..branch' }, { verifyCommand: null }, { path: secondPath }]) {
+  assert.deepEqual(events.at(-1)?.payload.find((repo) => repo.id === first.id), updated.json());
+  for (const payload of [[], { name: 42 }, { name: ' ' }, { defaultBranch: 'bad..branch' }, { verifyCommand: null }, { path: secondPath }]) {
     const response = await app.inject({ method: 'PATCH', url, payload });
     assert.equal(response.statusCode, 400, response.body);
   }
@@ -160,14 +211,24 @@ test('并发添加多仓，更新和删除受管仓库，成功变更广播且�
   const occupied = await app.inject({ method: 'DELETE', url });
   assert.equal(occupied.statusCode, 409, occupied.body);
   assert.deepEqual(occupied.json(), { error: '该仓库下仍有关联任务，无法删除' });
+  assert.deepEqual(store.getRepo(first.id), updated.json());
+  assert.deepEqual(store.getTask(task.json().id), task.json());
+  const reset = await app.inject({ method: 'PATCH', url, payload: { defaultBranch: '', verifyCommand: ' ' } });
+  assert.equal(reset.statusCode, 200, reset.body);
+  assert.deepEqual(reset.json(), { ...updated.json(), defaultBranch: 'main', verifyCommand: '' });
+  assert.deepEqual(store.getRepo(first.id), reset.json());
   const removed = await app.inject({ method: 'DELETE', url: `/api/repos/${second.id}` });
   assert.equal(removed.statusCode, 200, removed.body);
   assert.deepEqual(removed.json(), { ok: true });
   const missing = await app.inject({ method: 'DELETE', url: `/api/repos/${second.id}` });
   assert.equal(missing.statusCode, 404, missing.body);
-  assert.equal(events.length, 4);
+  assert.deepEqual(missing.json(), { error: '找不到受管仓库' });
+  assert.equal(store.getRepo(second.id), null);
+  const missingUpdate = await app.inject({ method: 'PATCH', url: `/api/repos/${second.id}`, payload: { name: '新名称' } });
+  assert.equal(missingUpdate.statusCode, 404, missingUpdate.body);
+  assert.equal(events.length, 5);
   assert.deepEqual(events.at(-1)?.payload, (await app.inject('/api/repos')).json());
-  assert.ok(events.at(-1)?.payload.some((repo) => repo.id === first.id && repo.defaultBranch === 'release/v2'));
+  assert.ok(events.at(-1)?.payload.some((repo) => repo.id === first.id && repo.defaultBranch === 'main'));
   assert.ok(!events.at(-1)?.payload.some((repo) => repo.id === second.id));
 });
 

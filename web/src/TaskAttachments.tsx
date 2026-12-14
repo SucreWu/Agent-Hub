@@ -37,7 +37,7 @@ export function AttachmentPicker({ label, disabled, onFiles }: {
   );
 }
 
-export function TaskAttachments({ taskId }: { taskId: string }) {
+export function TaskAttachments({ taskId, locked = false }: { taskId: string; locked?: boolean }) {
   const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<'upload' | 'delete' | null>(null);
@@ -108,10 +108,11 @@ export function TaskAttachments({ taskId }: { taskId: string }) {
         <span>需求附件{attachments.length > 0 ? `（${attachments.length}）` : ''}</span>
         <AttachmentPicker
           label={pending === 'upload' ? '上传中…' : '补充上传'}
-          disabled={loading || pending !== null}
+          disabled={locked || loading || pending !== null}
           onFiles={(files) => void upload(files)}
         />
       </div>
+      {locked && <p className="attachment-hint">本版附件已锁定，重置方案后可变更。</p>}
       {loading && <p className="attachment-hint" role="status">正在读取附件…</p>}
       {loadError && (
         <div className="attachment-toolbar">
@@ -147,7 +148,7 @@ export function TaskAttachments({ taskId }: { taskId: string }) {
                   <button
                     className="btn compact"
                     type="button"
-                    disabled={loading || pending !== null}
+                    disabled={locked || loading || pending !== null}
                     aria-label={`删除 ${attachment.filename}`}
                     onClick={() => void remove(attachment)}
                   >

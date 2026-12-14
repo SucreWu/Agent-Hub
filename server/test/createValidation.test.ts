@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -38,9 +38,19 @@ before(async () => {
   const output = ['模拟规划方案', '```json', JSON.stringify({ subtasks }), '```'].join('\n');
   const fakePlanner = path.join(root, 'fakePlanner.cjs');
   const frame = JSON.stringify({ result: output });
-  writeFileSync(fakePlanner, `process.stdin.resume(); process.stdin.on('end', () => console.log(${JSON.stringify(frame)}));`, 'utf8');
+  writeFileSync(fakePlanner, `
+    const fs = require('node:fs');
+    const assert = require('node:assert/strict');
+    assert.equal(fs.readFileSync('普通文件.txt', 'utf8'), '这是普通文件');
+    assert.equal(fs.existsSync('agent-hub.db'), false);
+    fs.writeFileSync('普通文件.txt', '模拟规划器意外写入');
+    fs.writeFileSync(require('node:path').join(__dirname, '规划现场.txt'), process.cwd());
+    process.stdin.resume();
+    process.stdin.on('end', () => console.log(${JSON.stringify(frame)}));
+  `, 'utf8');
   for (const id of ['agy-coder', 'mock-planner']) {
-    store.upsertWorker({ ...worker, id, engine: 'custom', commandPath: process.execPath, extraArgs: [fakePlanner],
+    store.upsertWorker({ ...worker, id, engine: 'custom', permission: id === 'agy-coder' ? 'workspace-write' : 'read-only',
+      commandPath: process.execPath, extraArgs: [fakePlanner],
       envVars: {}, systemPrompt: '', status: 'AVAILABLE' });
   }
   hubEvents.on('event', captureEvent);
@@ -96,6 +106,7 @@ test('任务字段非法时不建单、不绑定思源分组、不启动规划',
     ['title', [undefined, 7, ' \t']],
     ['requirement', [undefined, null, {}]],
     ['architectDriver', [null, 7, '', '  ', '未知工人']],
+    ['deferPlanning', [null, 0, 'false']],
     ['siyuanNotebookId', [7, ' ', '未配置笔记本']],
   ] as const) {
     for (const value of values) {
@@ -223,6 +234,38 @@ test('手动任务保留空需求和思源绑定', async () => {
   assert.equal(hasActiveExecution(saved.id), false);
 });
 
+async function waitForProposal(id: string) {
+  const deadline = Date.now() + 5000;
+  while (hasActiveExecution(id) && Date.now() < deadline) await delay(10);
+  assert.equal(hasActiveExecution(id), false, '模拟规划应结束');
+  const logs = store.listLogs(id);
+  const saved = store.getTask(id)!;
+  assert.equal(saved.status, 'PENDING_APPROVAL', logs.map(({ message }) => message).join('\n'));
+  return saved;
+}
+
+test('带附件建单只延后首次规划，打回后由原工人重新规划', async () => {
+  const architectDriver = 'mock-planner';
+  const created = await post('/api/tasks', { ...task, architectDriver, deferPlanning: true });
+  assert.equal(created.statusCode, 200);
+  const { id, status } = created.json();
+  assert.equal(status, 'NEW');
+  assert.equal(hasActiveExecution(id), false);
+  assert.equal(store.getTask(id)?.architectDriver, architectDriver);
+  assert.equal((await post(`/api/tasks/${id}/plan`, { workerId: architectDriver })).statusCode, 200);
+  const first = await waitForProposal(id);
+  const copied = readFileSync(path.join(root, '规划现场.txt'), 'utf8');
+  assert.notEqual(copied, root);
+  assert.equal(existsSync(copied), false);
+  assert.equal(readFileSync(plainFile, 'utf8'), '这是普通文件');
+  const rejected = await post(`/api/tasks/${id}/reject`, { proposalVersion: first.proposalVersion, comment: '补充验收' });
+  assert.equal(rejected.statusCode, 200, rejected.body);
+  const next = await waitForProposal(id);
+  assert.equal(next.proposalVersion, first.proposalVersion + 1);
+  assert.equal(next.architectDriver, architectDriver);
+  assert.equal(store.listLogs(id).filter((row) => row.workerId === architectDriver && row.message.includes('已调用')).length, 2);
+});
+
 test('缺省、显式 antigravity 与注册工人均可启动模拟自动规划', async () => {
   for (const architectDriver of [undefined, 'antigravity', 'mock-planner']) {
     const response = await post('/api/tasks', { ...task, architectDriver });
@@ -230,11 +273,8 @@ test('缺省、显式 antigravity 与注册工人均可启动模拟自动规划'
     const saved = response.json();
     assert.equal(saved.architectDriver, architectDriver ?? 'antigravity');
     assert.equal(saved.status, 'PLANNING');
-    const deadline = Date.now() + 5000;
-    while (hasActiveExecution(saved.id) && Date.now() < deadline) await delay(10);
-    assert.equal(hasActiveExecution(saved.id), false, '模拟规划应结束');
+    await waitForProposal(saved.id);
     const logs = store.listLogs(saved.id);
-    assert.equal(store.getTask(saved.id)?.status, 'PENDING_APPROVAL', logs.map(({ message }) => message).join('\n'));
     assert.ok(logs.some(({ workerId }) => workerId === (architectDriver === 'mock-planner' ? 'mock-planner' : 'agy-coder')));
     assert.match(store.getTask(saved.id)?.proposalMarkdown ?? '', /^模拟规划方案/);
     assert.equal(store.listSubtasks(saved.id)[0]?.title, '模拟子任务');

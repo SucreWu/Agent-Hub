@@ -191,7 +191,7 @@ async function proposal(repoId: string, ...subtasks: ProposalSubtaskInput[]) {
   return {
     id: task.id,
     url,
-    approve: () => api('POST', url + '/approve', { proposalVersion: store.getTask(task.id)!.proposalVersion }),
+    approve: () => api('POST', url + '/approve', { proposalVersion: store.getTask(task.id)!.proposalVersion, allowUnverified: true }),
     pause: (status = 200) => api<PauseResult>('POST', url + '/pause', undefined, status),
     resume: () => api('POST', url + '/resume'),
     detail: () => api<TaskDetail>('GET', url),
@@ -308,8 +308,9 @@ test('暂停保留已完成成果和运行现场，取消同工人排队并原�
   assert.equal(checkpoint.sessionId, 'session-wave-hold');
   assert.ok(checkpoint.worktreePath);
   assert.equal(checkpoint.worktreePath, running.worktreePath);
-  assert.equal(path.resolve(checkpoint.worktreePath), path.resolve(call.cwd));
-  assert.equal(readFileSync(path.join(checkpoint.worktreePath, 'wave-hold.txt'), 'utf8'), '暂停前已写入\n');
+  assert.ok(checkpoint.worktreePath.startsWith('worktrees/'));
+  assert.equal(store.getSubtask(checkpoint.id)?.worktreePath, call.cwd);
+  assert.equal(readFileSync(path.join(call.cwd, 'wave-hold.txt'), 'utf8'), '暂停前已写入\n');
   assert.equal(repo.git('rev-parse', 'main'), repo.base);
   assert.deepEqual(await task.pause(), { ok: true, status: 'PAUSED', pausedSubtasks: 0, draining: false });
   assert.deepEqual(await task.detail(), paused);
@@ -456,6 +457,6 @@ test('重启恢复保留手动暂停状态和断点，仅标记真正中断的�
   assert.equal((await interrupted.detail()).task.status, 'PAUSED_ATTENTION');
   assert.equal(store.getSubtask(orphan.id)?.status, 'FAILED');
   assert.deepEqual(await task.detail(), paused);
-  assert.equal(readFileSync(path.join(checkpoint.worktreePath, 'restart-hold.txt'), 'utf8'), '暂停前已写入\n');
+  assert.equal(readFileSync(path.join(store.getSubtask(checkpoint.id)!.worktreePath!, 'restart-hold.txt'), 'utf8'), '暂停前已写入\n');
   assert.equal(store.recoverInterruptedRuns(), 0);
 });

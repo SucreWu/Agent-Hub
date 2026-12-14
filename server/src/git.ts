@@ -293,22 +293,24 @@ async function registeredWorktrees(repoPath: string) {
 }
 
 async function addManagedWorktree(
-  repoPath: string, root: string, directory: string, mode: string[], baselineSha: string
+  repoPath: string, root: string, directory: string, mode: string[], baselineSha: string, reclaimEmpty = false,
 ): Promise<fs.BigIntStats> {
   assertManagedPath(root, directory);
   const registrations = await registeredWorktrees(repoPath);
-  if (fs.lstatSync(directory, { throwIfNoEntry: false }) || registrations.some((entry) => samePath(entry.worktreePath, directory))) {
+  const existing = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if ((existing && (!reclaimEmpty || !existing.isDirectory() || fs.readdirSync(directory).length)) ||
+      registrations.some((entry) => samePath(entry.worktreePath, directory))) {
     throw new Error(`工作树路径或登记已存在，已停止新建：${displayManagedPath(directory)}`);
   }
   fs.mkdirSync(path.dirname(directory), { recursive: true });
-  fs.mkdirSync(directory);
+  if (!existing) fs.mkdirSync(directory);
   const reserved = fs.lstatSync(directory, { bigint: true });
   try {
     await gitExec(repoPath, ['worktree', 'add', ...mode, '--', directory, baselineSha]);
   } catch (cause) {
     assertManagedPath(root, directory);
     const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
-    if (current?.isDirectory() && current.dev === reserved.dev && current.ino === reserved.ino &&
+    if (!existing && current?.isDirectory() && current.dev === reserved.dev && current.ino === reserved.ino &&
         fs.readdirSync(directory).length === 0 &&
         !(await registeredWorktrees(repoPath)).some((entry) => samePath(entry.worktreePath, directory))) {
       fs.rmdirSync(directory);
@@ -346,6 +348,29 @@ function integrationOwnerRef(branchName: string): string {
   return `refs/agent-hub/bases/${branchName}`;
 }
 
+function integrationHeadRef(branchName: string): string {
+  return `refs/agent-hub/heads/${branchName}`;
+}
+
+function isRoundIntegration(branchName: string): boolean {
+  return /^agent-run\/[a-f0-9]{20}\/[\w-]+\/[\w-]+\/integration$/.test(branchName);
+}
+
+/** 集成分支和可信头必须同进同退。不能把基线之后的任意手工提交认作审查成果。 */
+export async function integrationHead(repoPath: string, branch: string, expected?: string): Promise<string> {
+  if (!isRoundIntegration(branch)) throw new Error('集成分支不属于受管轮次');
+  const ref = integrationHeadRef(branch);
+  const [head, recorded] = await Promise.all([
+    branchBaseline(repoPath, `refs/heads/${branch}`),
+    gitExec(repoPath, ['for-each-ref', '--format=%(objectname)', ref]),
+  ]);
+  if (!recorded) throw new Error('缺少集成头登记，无法确认历史分支的改动来源，请核对并重新审批方案');
+  if (head !== recorded || (expected && recorded !== expected)) {
+    throw new Error(`集成分支已偏离已审查提交，停止发布。登记 ${recorded}，实际 ${head}`);
+  }
+  return head;
+}
+
 function updateRoundRefs(repoPath: string, commands: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = execFile('git', ['--no-replace-objects', ...NO_HOOKS, 'update-ref', '--no-deref', '--stdin'],
@@ -355,49 +380,96 @@ function updateRoundRefs(repoPath: string, commands: string[]): Promise<void> {
   });
 }
 
-export async function createRoundIntegration(scope: RoundScope, baseBranch: string): Promise<RoundBranch> {
+export async function createRoundIntegration(
+  scope: RoundScope, baseBranch: string, claim?: { approvedBase?: string | null; checkpoint?: string },
+): Promise<RoundBranch> {
   return withRepoLock(scope.repoPath, async () => {
+    if (claim && isRoundIntegration(baseBranch)) throw new Error('不能将受管集成分支用作其他任务的发布目标');
     const location = await roundLocation(scope);
     const branchName = `${location.branchPrefix}/integration`;
-    const baselineSha = await branchBaseline(scope.repoPath, baseBranch);
+    const baselineSha = claim?.checkpoint
+      ? await requireCommitSha(scope.repoPath, claim.checkpoint)
+      : await branchBaseline(scope.repoPath, claim ? `refs/heads/${baseBranch}` : baseBranch);
     const ownerRef = integrationOwnerRef(branchName);
+    const headRef = integrationHeadRef(branchName);
     assertManagedPath(location.root, location.directory);
     const previous = await gitExec(scope.repoPath, ['for-each-ref', '--format=%(refname)',
-      integrationOwnerRef(location.branchPrefix), `refs/heads/${location.branchPrefix}`]);
+      integrationOwnerRef(location.branchPrefix), integrationHeadRef(location.branchPrefix), `refs/heads/${location.branchPrefix}`]);
     const registrations = await registeredWorktrees(scope.repoPath);
     const hasRegistration = registrations.some(({ worktreePath }) => {
       const relative = path.relative(location.directory, worktreePath);
       return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
     });
+    // 三个引用原子创建成功但任务尚未登记时，只认领完全未推进、没有其他现场的同轮分支。
+    if (claim && previous && !hasRegistration && !fs.existsSync(location.directory)) {
+      const refs = previous.split(/\r?\n/);
+      const owned = [ownerRef, headRef, `refs/heads/${branchName}`];
+      if (refs.length === owned.length && owned.every((ref) => refs.includes(ref))) {
+        const baseline = await branchBaseline(scope.repoPath, ownerRef);
+        await integrationHead(scope.repoPath, branchName, baseline);
+        if (claim.approvedBase && baseline !== claim.approvedBase) throw new Error('集成分支与获批基线不符，请重新审批');
+        return { branchName, baselineSha: baseline };
+      }
+    }
     if (previous || hasRegistration || fs.lstatSync(location.directory, { throwIfNoEntry: false })) {
       throw new Error(`执行轮次的资源已存在，已停止新建：${scope.roundId}`);
     }
+    if (claim?.approvedBase && claim.approvedBase !== baselineSha) throw new Error('目标分支已偏离获批基线，请重新审批');
     await updateRoundRefs(scope.repoPath, [
+      ...(claim && !claim.checkpoint ? [`verify refs/heads/${baseBranch} ${baselineSha}`] : []),
       `create refs/heads/${branchName} ${baselineSha}`, `create ${ownerRef} ${baselineSha}`,
+      `create ${headRef} ${baselineSha}`,
     ]);
     return { branchName, baselineSha };
   });
 }
 
-export async function createRoundWorktree(scope: RoundScope, subtaskId: string, baseBranch: string): Promise<RoundWorktree> {
+export async function createRoundWorktree(
+  scope: RoundScope, subtaskId: string, baseBranch: string, claim = false,
+): Promise<RoundWorktree> {
   return withRepoLock(scope.repoPath, async () => {
     const location = await roundLocation(scope);
     const key = checkedComponent(subtaskId);
     const branchName = `${location.branchPrefix}/workers/${key}`;
     const worktreePath = path.join(location.directory, 'workers', key);
     const baselineSha = await branchBaseline(scope.repoPath, baseBranch);
+    const binding = { branchName, worktreePath, baselineSha };
+    const owner: WorktreeOwner = {
+      repository: location.repository, taskId: scope.taskId, roundId: scope.roundId, kind: 'worker', key, branchName, baselineSha,
+    };
+    const intent = `refs/agent-hub/creating/${branchName}`;
+    const pending = claim ? await gitExec(scope.repoPath, ['for-each-ref', '--format=%(objectname)', intent]) : '';
+    if (pending && pending !== baselineSha) throw new Error('中断现场与本次启动基线不符，已保留');
     if (await gitExec(scope.repoPath, ['for-each-ref', '--format=%(refname)', `refs/heads/${branchName}`])) {
+      if (claim) {
+        if (pending && !(await registeredWorktrees(scope.repoPath)).some((entry) =>
+          entry.branchRef === `refs/heads/${branchName}` || samePath(entry.worktreePath, worktreePath))) {
+          // Git 已建立分支但尚未登记工作树时，只能从原始分支和未占用目录继续。
+          if (await branchBaseline(scope.repoPath, `refs/heads/${branchName}`) !== baselineSha) {
+            throw new Error('中断的工人分支已偏离创建基线，已保留');
+          }
+          await addManagedWorktree(scope.repoPath, location.root, worktreePath, [], branchName, true);
+        }
+        // 工作树已登记而数据库尚未绑定。无凭据时，仅限有创建意图的原始干净现场补写归属。
+        const { head } = await inspectRoundWorktree(scope, key, binding, 'worker', pending === baselineSha ? owner : undefined);
+        if (head !== baselineSha) throw new Error('待认领的工人分支已有额外提交，已保留');
+        await assertCleanWorktree(worktreePath);
+        if (pending) await gitExec(scope.repoPath, ['update-ref', '--no-deref', '-d', intent, baselineSha]);
+        return binding;
+      }
       throw new Error(`子任务分支已存在，已停止新建：${branchName}`);
     }
-    await addManagedWorktree(scope.repoPath, location.root, worktreePath, ['-b', branchName], baselineSha);
-    await writeOwner(worktreePath, {
-      repository: location.repository, taskId: scope.taskId, roundId: scope.roundId, kind: 'worker', key, branchName, baselineSha,
-    });
-    return { worktreePath, branchName, baselineSha };
+    if (claim && !pending) await gitExec(scope.repoPath, ['update-ref', '--no-deref', intent, baselineSha, '']);
+    await addManagedWorktree(scope.repoPath, location.root, worktreePath, ['-b', branchName], baselineSha, Boolean(pending));
+    await writeOwner(worktreePath, owner);
+    if (claim) await gitExec(scope.repoPath, ['update-ref', '--no-deref', '-d', intent, baselineSha]);
+    return binding;
   });
 }
 
-async function inspectRoundWorktree(scope: RoundScope, key: string, binding: RoundWorktree, kind: WorktreeOwner['kind']) {
+async function inspectRoundWorktree(
+  scope: RoundScope, key: string, binding: RoundWorktree, kind: WorktreeOwner['kind'], pendingOwner?: WorktreeOwner,
+) {
   const location = await roundLocation(scope);
   const directory = path.join(location.directory, kind === 'worker' ? 'workers' : 'conflicts', checkedComponent(key));
   const branchName = kind === 'worker' ? `${location.branchPrefix}/workers/${key}` : '';
@@ -417,6 +489,11 @@ async function inspectRoundWorktree(scope: RoundScope, key: string, binding: Rou
   if (await repositoryDirectory(directory) !== location.repository ||
       !samePath(await gitExec(directory, ['rev-parse', '--show-toplevel']), directory)) {
     throw new Error(`工作树不属于预期仓库：${displayManagedPath(directory)}`);
+  }
+  if (pendingOwner && !fs.lstatSync(await ownerFile(directory), { throwIfNoEntry: false })) {
+    if (await branchBaseline(directory, 'HEAD') !== pendingOwner.baselineSha) throw new Error('未登记的工人现场提交已变更');
+    await assertCleanWorktree(directory);
+    await writeOwner(directory, pendingOwner);
   }
   const owner = await readOwner(directory);
   if (owner.repository !== location.repository || owner.kind !== kind || owner.key !== key ||
@@ -480,7 +557,7 @@ async function inspectIntegration(scope: RoundScope, binding: RoundBranch): Prom
   const branch = `${branchPrefix}/integration`;
   const baseline = await gitExec(scope.repoPath, ['rev-parse', '--verify', integrationOwnerRef(branch)]);
   if (branch !== binding.branchName || baseline !== binding.baselineSha) throw new Error('集成分支归属或基线不符');
-  const head = await branchBaseline(scope.repoPath, `refs/heads/${branch}`);
+  const head = await integrationHead(scope.repoPath, branch);
   await gitExec(scope.repoPath, ['merge-base', '--is-ancestor', baseline, head]);
   return head;
 }
@@ -494,6 +571,7 @@ export function cleanupRoundIntegration(scope: RoundScope, binding: RoundBranch)
     const head = await inspectIntegration(scope, binding);
     await removeRoundBranch(scope.repoPath, binding.branchName, head, [
       `delete ${integrationOwnerRef(binding.branchName)} ${binding.baselineSha}`,
+      `delete ${integrationHeadRef(binding.branchName)} ${head}`,
     ]);
     return { removed: true, reason: '已清理本轮集成分支' };
   }).catch(preserved);
@@ -524,7 +602,7 @@ function normalizeOwnedPath(value: string): string {
 
 export function checkOwnedPaths(changedFiles: string[], ownedPaths: string[]): string[] {
   if (!ownedPaths || ownedPaths.length === 0) {
-    return [];
+    return [...changedFiles];
   }
   const normalizedPrefixes = ownedPaths.map(normalizeOwnedPath);
   // Git 的路径分隔符统一为正斜杠；文件名中的反斜杠在 Unix 上是普通字符。
@@ -712,10 +790,11 @@ async function assertInspectableWorktree(worktreePath: string): Promise<void> {
   }
 }
 
-async function assertCleanWorktree(worktreePath: string): Promise<void> {
+export async function assertCleanWorktree(worktreePath: string, includeIgnored = false): Promise<void> {
   await assertInspectableWorktree(worktreePath);
   if (await gitOutput(worktreePath, ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
-    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'])) {
+    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+    ...(includeIgnored ? ['--ignored=matching'] : [])])) {
     throw new Error(`工作区有未提交改动，已暂停切换、校验或合并：${displayManagedPath(worktreePath)}`);
   }
 }
@@ -760,6 +839,7 @@ async function checkoutCleanBranch(repoPath: string, branchName: string): Promis
 /** 在独立工作树合入固定提交，安全清理后再按预期旧值快进目标分支。 */
 export async function mergeBranchInto(repoPath: string, sourceBranch: string, targetBranch: string, reviewedSha?: string): Promise<string> {
   const targetSha = await gitExec(repoPath, ['show-ref', '--verify', '--hash', '--', `refs/heads/${targetBranch}`]);
+  if (isRoundIntegration(targetBranch)) await integrationHead(repoPath, targetBranch, targetSha);
   const source = reviewedSha === undefined
     ? await gitExec(repoPath, ['show-ref', '--verify', '--hash', '--', `refs/heads/${sourceBranch}`])
     : await requireCommitSha(repoPath, reviewedSha);
@@ -913,9 +993,11 @@ export async function advanceConflictSource(
   repoPath: string,
   sourceBranch: string,
   sourceCommit: string,
-  resolvedCommit: string
+  resolvedCommit: string,
+  signal?: AbortSignal,
+  integration?: { branch: string; sha: string },
 ): Promise<void> {
-  await fastForwardExpected(repoPath, sourceBranch, sourceCommit, resolvedCommit);
+  await fastForwardExpected(repoPath, sourceBranch, sourceCommit, resolvedCommit, signal, integration);
 }
 
 export async function removeWorktree(
@@ -947,13 +1029,20 @@ export function runVerifyCommand(
   });
 }
 
+interface VerifyResult {
+  ok: boolean;
+  output: string;
+  exitCode: number | null;
+  aborted?: boolean;
+}
+
 function runVerifyProcess(
   cwd: string,
   command: string,
   onLog: (level: 'stdout' | 'stderr', text: string) => void,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; output: string; aborted?: boolean }> {
-  if (signal?.aborted) return Promise.resolve({ ok: false, output: '', aborted: true });
+): Promise<VerifyResult> {
+  if (signal?.aborted) return Promise.resolve({ ok: false, output: '', exitCode: null, aborted: true });
 
   return new Promise((resolve) => {
     const windows = process.platform === 'win32';
@@ -969,11 +1058,11 @@ function runVerifyProcess(
       aborted = true;
       terminateChildProcess(child, true);
     };
-    const finish = (ok: boolean, error?: Error) => {
+    const finish = (exitCode: number | null, error?: Error) => {
       signal?.removeEventListener('abort', onAbort);
       resolve(aborted
-        ? { ok: false, output: combined, aborted: true }
-        : { ok, output: error ? `${combined}\n${error.message}` : combined });
+        ? { ok: false, output: combined, exitCode, aborted: true }
+        : { ok: exitCode === 0, exitCode, output: error ? `${combined}\n${error.message}` : combined });
     };
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString('utf8');
@@ -985,8 +1074,8 @@ function runVerifyProcess(
       combined += text;
       onLog('stderr', text);
     });
-    child.on('close', (code) => finish(code === 0));
-    child.on('error', (err) => finish(false, err));
+    child.on('close', (code) => finish(code));
+    child.on('error', (err) => finish(null, err));
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
   });
@@ -1010,6 +1099,8 @@ interface CandidateOptions {
   targetSha: string;
   integrationSha: string;
   verifyCommand?: string;
+  onCandidate?: (cwd: string, sha: string) => Promise<void>;
+  onVerification?: (sha: string, result: VerifyResult) => void;
   onLog?: (level: 'stdout' | 'stderr', text: string) => void;
   worktreesRoot?: string;
   signal?: AbortSignal;
@@ -1042,7 +1133,9 @@ async function checkCheckoutCollisions(cwd: string, from: string, to: string): P
 }
 
 /** 先锁定目标的预期旧值，再更新检出文件和索引，最后提交同一笔引用事务。 */
-async function advanceCheckout(cwd: string, ref: string, expected: string, commit: string, signal?: AbortSignal): Promise<void> {
+async function advanceCheckout(
+  cwd: string, ref: string, expected: string, commit: string, updates: string[], signal?: AbortSignal,
+): Promise<void> {
   assertExecutionActive(signal);
   const child = spawn('git', ['--no-replace-objects', ...NO_HOOKS,
     'update-ref', '--no-deref', '--stdin'], { cwd, windowsHide: true });
@@ -1057,7 +1150,7 @@ async function advanceCheckout(cwd: string, ref: string, expected: string, commi
   const switchTree = (from: string, to: string) => gitExec(cwd, ['read-tree', '--recurse-submodules', '-u', '-m', from, to]);
   let switched = false;
   try {
-    child.stdin.write(`start\nupdate ${ref} ${commit} ${expected}\nprepare\n`);
+    child.stdin.write(`start\n${updates.join('\n')}\nprepare\n`);
     for (const reply of ['start: ok', 'prepare: ok']) {
       if ((await replies.next()).value !== reply) throw new Error(`无法锁定目标分支的预期提交：${ref} ${diagnostic}`);
     }
@@ -1085,8 +1178,10 @@ async function advanceCheckout(cwd: string, ref: string, expected: string, commi
 
 async function fastForwardExpected(
   repoPath: string, branch: string, expected: string, commit: string, signal?: AbortSignal,
+  integration?: { branch: string; sha: string },
 ): Promise<void> {
   assertExecutionActive(signal);
+  if (integration && isRoundIntegration(branch)) throw new Error('发布目标不能是受管集成分支');
   const ref = `refs/heads/${branch}`;
   await gitExec(repoPath, ['check-ref-format', ref]);
   await requireCommitSha(repoPath, expected);
@@ -1098,11 +1193,22 @@ async function fastForwardExpected(
     if (await gitExec(repoPath, ['rev-parse', '--verify', ref]) !== expected) {
       throw new Error(`目标分支 ${branch} 已偏离预期提交 ${expected}，请重新生成候选`);
     }
+    const updates = [`update ${ref} ${commit} ${expected}`];
+    if (isRoundIntegration(branch)) {
+      await integrationHead(repoPath, branch, expected);
+      updates.push(`update ${integrationHeadRef(branch)} ${commit} ${expected}`);
+    }
+    if (integration) {
+      await integrationHead(repoPath, integration.branch, integration.sha);
+      // 发布事务同时锁定集成头和目标旧值，排除验收与落地之间的手工推进。
+      updates.push(`verify refs/heads/${integration.branch} ${integration.sha}`,
+        `verify ${integrationHeadRef(integration.branch)} ${integration.sha}`);
+    }
     const checkouts = (await registeredWorktrees(repoPath)).filter((entry) => entry.branchRef === ref);
     if (checkouts.length > 1) throw new Error(`目标分支 ${branch} 有多个检出现场，无法安全快进`);
     if (checkouts.length === 0) {
       assertExecutionActive(signal);
-      await gitExec(repoPath, ['update-ref', '--no-deref', ref, commit, expected]);
+      await updateRoundRefs(repoPath, updates);
       return;
     }
     const cwd = checkouts[0].worktreePath;
@@ -1110,7 +1216,7 @@ async function fastForwardExpected(
         !samePath(await gitExec(cwd, ['rev-parse', '--show-toplevel']), cwd)) {
       throw new Error(`目标工作树的仓库归属与登记不符：${displayManagedPath(cwd)}`);
     }
-    await advanceCheckout(cwd, ref, expected, commit, signal);
+    await advanceCheckout(cwd, ref, expected, commit, updates, signal);
   });
 }
 
@@ -1253,6 +1359,12 @@ export async function publishCandidate(repoPath: string, options: CandidateOptio
     await gitExec(cwd, ['merge-base', '--is-ancestor', integrationSha, candidateSha]);
     await assertCandidate();
     assertExecutionActive(signal);
+    if (options.onCandidate) {
+      await options.onCandidate(cwd, candidateSha);
+      assertExecutionActive(signal);
+      await assertCandidate();
+      assertExecutionActive(signal);
+    }
     if (verifyCommand?.trim()) {
       const cleanup: (() => void)[] = [];
       dependenciesDetached = false;
@@ -1261,9 +1373,10 @@ export async function publishCandidate(repoPath: string, options: CandidateOptio
         verificationStarted = true;
         const result = await runVerifyProcess(cwd, verifyCommand, onLog, signal);
         output = result.output;
+        options.onVerification?.(candidateSha, result);
         if (result.aborted) throw new ExecutionPausedError('验收校验已手动暂停');
         assertExecutionActive(signal);
-        if (!result.ok) throw new Error(`候选校验命令失败：${verifyCommand}\n${output}`);
+        if (!result.ok) throw new Error(`候选校验命令失败：${verifyCommand}（${result.exitCode === null ? '进程未正常退出' : '退出码 ' + result.exitCode}）\n${output}`);
       } finally {
         try {
           for (const remove of cleanup.reverse()) remove();

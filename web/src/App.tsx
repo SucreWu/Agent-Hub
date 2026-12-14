@@ -18,16 +18,25 @@ import { RunLogs, logMatchesScope, mergeLogEntries, type LogScope, type RunLogEn
 import { SettingsDrawer } from './SettingsDrawer';
 import { SiyuanSync } from './SiyuanSync';
 import { TaskAttachments } from './TaskAttachments';
+import type { ActionReceipt } from '../../server/src/types';
 import { TaskChat, useTaskChat, type ActionFeedback, type ReassignAction, type ReassignSource } from './TaskChat';
 import { useHubEvents } from './useHubEvents';
 import { WorkerAssignment, type WorkerAssignmentRecord } from './WorkerAssignment';
 
 interface SubtaskRecord extends WorkerAssignmentRecord, Partial<ModelConfig> {
   id: string;
+  executionId?: string | null;
+  updatedAt?: string;
   wave: number;
   title: string;
   prompt: string;
   ownedPaths: string[];
+  kind?: 'implement' | 'review' | 'verify';
+  requiredPaths?: string[];
+  acceptance?: string;
+  verdict?: 'PASS' | 'REJECT' | 'UNKNOWN' | null;
+  checkedTree?: string | null;
+  reviewSummary?: string | null;
   status: string;
   sessionId: string | null;
   diffText: string;
@@ -36,7 +45,20 @@ interface SubtaskRecord extends WorkerAssignmentRecord, Partial<ModelConfig> {
 }
 
 interface TaskDetail {
-  task: TaskRecord;
+  deliveryPending?: boolean;
+  verification?: {
+    candidateSha: string;
+    tree: string;
+    result: 'passed' | 'failed' | 'aborted';
+    exitCode: number | null;
+    verifyCommand: string;
+    summary: string;
+    createdAt: string;
+  } | null;
+  task: TaskRecord & { executionRunId?: string | null };
+  actionReceipts?: (ActionReceipt & {
+    recovery?: { token: string; workerId: string; kind: string; instruction: string };
+  })[];
   subtasks: SubtaskRecord[];
   logs: RunLogEntry[];
   plannerRunning?: boolean;
@@ -46,7 +68,7 @@ interface TaskDetail {
 
 type ConflictInfo = NonNullable<TaskRecord['conflictInfo']>;
 type TaskDetailResponse = Omit<TaskDetail, 'task'> & {
-  task: Omit<TaskRecord, 'conflictInfo'> & {
+  task: Omit<TaskDetail['task'], 'conflictInfo'> & {
     conflictInfo?: (Pick<ConflictInfo, 'sourceBranch' | 'targetBranch'> & { files?: string[]; conflictFiles?: string[] }) | null;
   };
 };
@@ -423,7 +445,7 @@ function ReassignControls({ subtasks, workers, source, disabled, pending, feedba
       </button>
       {showFeedback && feedback && (
         <p className={`action-feedback ${feedback.sent ? 'success' : 'error'}`} role={feedback.sent ? 'status' : 'alert'}>
-          {feedback.sent ? '已提交转派' : feedback.error}
+          {feedback.sent ? feedback.receipt?.detail ?? '已提交转派' : feedback.error}
         </p>
       )}
     </form>
@@ -578,7 +600,7 @@ export default function App() {
   const [snapshotRevision, setSnapshotRevision] = useState(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const [loadedDetail, setDetail] = useState<Omit<TaskDetail, 'logs'> | null>(null);
-  const [taskActionPending, setTaskActionPending] = useState<'pause' | 'resume' | 'reset' | 'delete' | null>(null);
+  const [taskActionPending, setTaskActionPending] = useState<'pause' | 'resume' | 'resumeAction' | 'reset' | 'delete' | null>(null);
   const [taskActionError, setTaskActionError] = useState('');
   const taskActionRequest = useRef<symbol | null>(null);
   const tasksRequest = useRef(0);
@@ -622,11 +644,13 @@ export default function App() {
   const {
     thread, busy, loadConversation, receiveMessage, receiveChatEvent, enqueueQuestion,
     sendDraft, editDraft, addFiles, removeFile, uploadFile, dispatchAction, resetSession,
-  } = useTaskChat(selectedTaskId, chatActive);
+  } = useTaskChat(selectedTaskId, chatActive, detail);
   const canAskSupervisor = Boolean(chatWorkerId) &&
     !(thread.sending || thread.pendingReceipt || thread.pendingAction !== null || thread.resettingSession);
   const availableWorkers = workers.filter(({ status }) => status === 'AVAILABLE');
-  const reassignableSubtasks = detail?.subtasks.filter(canReassignSubtask) ?? [];
+  const interruptedActions = new Set(detail?.actionReceipts
+    ?.filter((r) => r.status === 'interrupted' && r.subtaskId).map((r) => r.subtaskId));
+  const reassignableSubtasks = detail?.subtasks.filter((item) => canReassignSubtask(item) || interruptedActions.has(item.id)) ?? [];
   const taskStatus = detail?.task.status;
   const canEditAssignments = taskStatus === 'PENDING_APPROVAL';
   const showPauseDiagnostics = taskStatus === 'PAUSED_ATTENTION' || taskStatus === 'PAUSED_QUOTA';
@@ -804,6 +828,9 @@ export default function App() {
             setRequiresDetailRefresh(false);
             setDetail({
               subtasks,
+              actionReceipts: response.actionReceipts,
+              deliveryPending: response.deliveryPending,
+              verification: response.verification,
               plannerRunning,
               pausing,
               task: {
@@ -1051,7 +1078,7 @@ export default function App() {
     } catch (error) {
       if (activeSelection.current !== selection) return false;
       if (error instanceof ApiError && error.status === 409) {
-        setProposalNotice('方案版本或任务状态已变化，请核对最新详情并重新确认。');
+        setProposalNotice(error.message + '。请核对最新详情并重新确认。');
         setRequiresDetailRefresh(true);
         await loadDetail(task.id);
       } else if (proposalRequest.current === request) {
@@ -1067,7 +1094,7 @@ export default function App() {
   };
 
   const runTaskAction = async (
-    action: 'pause' | 'resume' | 'reset' | 'delete',
+    action: 'pause' | 'resume' | 'resumeAction' | 'reset' | 'delete',
     taskId: string,
     execute: () => Promise<void>,
   ) => {
@@ -1588,7 +1615,9 @@ export default function App() {
                 <div>
                   <h3 className="content-label">原始需求</h3>
                   <div className="pre-box">{detail.task.requirement || '(无详细描述)'}</div>
-                  <TaskAttachments key={detail.task.id} taskId={detail.task.id} />
+                  <TaskAttachments key={detail.task.id} taskId={detail.task.id}
+                    locked={detail.task.approvedProposalVersion != null ||
+                      ['PLANNING', 'PENDING_APPROVAL'].includes(detail.task.status)} />
                 </div>
 
                 <div>
@@ -1604,7 +1633,7 @@ export default function App() {
                 <div>
                   <h3 className="content-label">子任务 DAG 分工 ({detail.subtasks.length})</h3>
                   {detail.subtasks.map((st) => {
-                    const canReassign = canReassignSubtask(st);
+                    const canReassign = canReassignSubtask(st) || interruptedActions.has(st.id);
                     const source = `reassign-card:${st.id}` as const;
                     return (
                       <div key={st.id} className="subtask-row">
@@ -1630,7 +1659,9 @@ export default function App() {
                               </select>
                             )}
                             <WorkerAssignment {...st} />
-                            <span className={`badge ${st.status}`}>{st.status}</span>
+                            {st.status === 'DONE' && st.verdict && st.verdict !== 'PASS'
+                              ? <span className="badge FAILED">候选未通过</span>
+                              : <span className={`badge ${st.status}`}>{st.status}</span>}
                             {st.sessionId && (
                               <span className="badge" title={st.sessionId}>Session&nbsp;<code>{st.sessionId.slice(0, 10)}</code></span>
                             )}
@@ -1642,6 +1673,19 @@ export default function App() {
                           editable={canEditAssignments || canConfigurePaused(detail.task.status, st.status)} locked={proposalLocked}
                           onSave={(config) => void changeProposal({ type: 'configure', subtaskId: st.id, ...config })}
                         />
+                        {st.kind && <div className="subtask-paths">
+                          {{ implement: '开发', review: '只读审查', verify: '只读验证' }[st.kind]}
+                          {st.acceptance && ' · ' + st.acceptance}
+                        </div>}
+                        {Boolean(st.requiredPaths?.length) && (
+                          <div className="subtask-paths">必改文件 {st.requiredPaths?.join('、')}</div>
+                        )}
+                        {st.verdict && (
+                          <div className={st.verdict === 'PASS' ? 'subtask-paths' : 'subtask-error'}>
+                            审查结论 {st.verdict} · <code title={st.checkedTree ?? ''}>{st.checkedTree?.slice(0, 12)}</code>
+                            {st.reviewSummary && ' · ' + st.reviewSummary}
+                          </div>
+                        )}
                         {st.ownedPaths.length > 0 && (
                           <div className="subtask-paths">
                             允许路径: {st.ownedPaths.join(', ')}
@@ -1655,6 +1699,7 @@ export default function App() {
                             </button>
                             {canReassign && (
                               <ReassignControls
+                                key={st.executionId ?? detail.task.proposalVersion}
                                 subtasks={[st]}
                                 workers={availableWorkers}
                                 source={source}
@@ -1693,16 +1738,34 @@ export default function App() {
               <div className="detail-stack">
                 {detail.task.summaryReport && (
                   <div>
-                    <h3 className="content-label">自动验收报告</h3>
+                    <h3 className="content-label">{detail.task.status === 'DONE' ? '自动验收报告' : '执行状态与处理建议'}</h3>
+                    {detail.task.status === 'DONE' && detail.task.approvalSnapshot === null &&
+                      <p className="attachment-hint">此任务属于旧流程，缺少新版验收证据。</p>}
                     <div className="pre-box">{detail.task.summaryReport}</div>
+                  </div>
+                )}
+                {detail.verification && (
+                  <div>
+                    <h3 className="content-label">最近一次命令验证 · {new Date(detail.verification.createdAt).toLocaleString()}</h3>
+                    <div className="pre-box">{[
+                      detail.verification.verifyCommand,
+                      '候选提交 ' + detail.verification.candidateSha,
+                      '文件树 ' + detail.verification.tree,
+                      ({ passed: '通过', failed: '失败', aborted: '已中断' })[detail.verification.result] +
+                        ' · 退出码 ' + (detail.verification.exitCode ?? '未取得'),
+                      detail.verification.summary,
+                    ].filter(Boolean).join('\n')}</div>
                   </div>
                 )}
                 {detail.subtasks.map((st) => (
                   <div key={st.id}>
                     <h3 className="content-label">
-                      {st.id} ({st.workerId}) Diff
+                      {st.id} ({st.workerId}) {st.kind && st.kind !== 'implement' ? '只读验收' : 'Diff'}
                     </h3>
-                    <div className="pre-box">{st.diffText || '(暂无代码 Diff)'}</div>
+                    <div className="pre-box">{st.kind && st.kind !== 'implement'
+                      ? [st.verdict || '尚无结构化结论', st.checkedTree, st.reviewSummary || st.lastOutput || st.errorMessage]
+                        .filter(Boolean).join('\n')
+                      : st.diffText || '(暂无代码 Diff)'}</div>
                   </div>
                 ))}
               </div>
@@ -1724,10 +1787,11 @@ export default function App() {
           </div>
           {detail && (
             <TaskChat
-              key={detail.task.id}
+              key={`${detail.task.id}:${detail.task.proposalVersion}:${detail.task.executionRunId ?? ''}`}
               active={chatActive}
               connection={connection}
               taskStatus={detail.task.status}
+              actionContext={detail}
               thread={thread}
               busy={busy}
               workers={chatWorkers}
@@ -1750,6 +1814,33 @@ export default function App() {
               <>
                 <div>
                   <h3 className="content-label">当前状态</h3>
+                  {detail.actionReceipts?.filter((r) => r.status === 'queued' || r.status === 'interrupted').map((r) => (
+                    <p key={r.actionId} role="status" className={r.status === 'interrupted' ? 'action-feedback error' : 'action-feedback'}>
+                      {r.subtaskId ?? '任务'} · {r.status === 'queued' ? '监工指令已排队' :
+                        r.recovery ? r.detail : `指令中断，需重新下发。 ${r.detail}`}
+                      {r.recovery && <>
+                        <br />
+                        {r.recovery.kind === 'reassign_subtask' ? '转派给' : '返工工人'} {r.recovery.workerId}
+                        {r.recovery.instruction && <span> · {r.recovery.instruction}</span>}
+                        <br />
+                        <button
+                          className="btn compact" type="button" disabled={busy || taskActionPending !== null || detail.pausing}
+                          onClick={() => void runTaskAction('resumeAction', detail.task.id, async () => {
+                            try {
+                              await api(`/api/tasks/${encodeURIComponent(detail.task.id)}/actions/${encodeURIComponent(r.actionId)}/resume`, {
+                                method: 'POST', body: JSON.stringify({ token: r.recovery!.token }),
+                              });
+                            } finally {
+                              await loadDetail(detail.task.id);
+                            }
+                          })}
+                        >恢复原指令</button>
+                      </>}
+                    </p>
+                  ))}
+                  {detail.deliveryPending && <div className="action-feedback error">
+                    正在合入或核对上次发布结果。若已暂停，请先恢复仓库连接并继续执行。
+                  </div>}
                   <div className="task-status-actions">
                     <span className={`badge ${detail.task.status}`}>{detail.task.status}</span>
                     {showPauseDiagnostics && (
@@ -1760,7 +1851,7 @@ export default function App() {
                   </div>
                   {canReassignFromPanel && !detail.task.conflictInfo && (
                     <ReassignControls
-                      key={detail.task.id}
+                      key={`${detail.task.id}:${detail.task.proposalVersion}:${detail.task.executionRunId ?? ''}`}
                       subtasks={reassignableSubtasks}
                       workers={availableWorkers}
                       source="reassign-panel"
@@ -1810,7 +1901,8 @@ export default function App() {
 
                 {detail.task.mergeCommit && (
                   <div className="action-feedback success">
-                    已自动合入本地主分支 · Commit: <code>{detail.task.mergeCommit}</code>
+                    已合入本地分支 {detail.task.approvalSnapshot?.targetBranch ?? detail.task.targetBranch} · <code>{detail.task.mergeCommit}</code>
+                    {detail.task.approvalSnapshot === null && <div>历史交付缺少新版验收证据。</div>}
                   </div>
                 )}
 
@@ -1818,7 +1910,8 @@ export default function App() {
                   <ApprovalPanel
                     key={`${detail.task.id}:${detail.task.proposalVersion}`}
                     disabled={proposalLocked}
-                    onDecision={(type, comment) => changeProposal({ type, comment })}
+                    snapshot={detail.task.approvalSnapshot}
+                    onDecision={(type, comment, allowUnverified) => changeProposal({ type, comment, allowUnverified })}
                   />
                 )}
 

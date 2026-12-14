@@ -7,6 +7,9 @@ import {
 } from './adapters/supervisorCli.js';
 import { ATTACHMENT_PATH_HINT, AttachmentError, attachmentPromptPath } from './attachments.js';
 import { DATA_DIR, db, store, SupervisorStoreError } from './db.js';
+import { openReadonlyCopy } from './planningWorkspace.js';
+import { requestWorkerSlot } from './workerSlots.js';
+import { captureActionScope } from './supervisorActions.js';
 import type { EnqueueMessageInput, TaskAttachment, TaskChatInput, TaskMessage, TurnTerminalStatus } from './types.js';
 
 export class ChatRequestError extends Error {
@@ -163,7 +166,7 @@ interface ChatRuntimeOptions {
   recordUsage?(message: TaskMessage, options: SupervisorCliOptions,
     result: Pick<SupervisorCliResult, 'exitCode' | 'usage' | 'error'>): void;
   emit(type: 'chatState' | 'chatDelta' | 'message', payload: unknown): void;
-  finalMessage(message: TaskMessage): PublicChatMessage;
+  finalMessage(message: TaskMessage, scope?: ReturnType<typeof captureActionScope>): PublicChatMessage;
   log(message: TaskMessage, detail: string): void;
   start?: typeof startSupervisorCli;
 }
@@ -341,15 +344,35 @@ export class SupervisorChat {
     let status: TurnTerminalStatus = 'failed';
     let content: string;
     let readiness: NodeJS.Timeout | undefined;
+    let release: (() => void) | undefined;
+    let snapshot: Awaited<ReturnType<typeof openReadonlyCopy>> | undefined;
     let options: SupervisorCliOptions | undefined;
+    let actionScope: ReturnType<typeof captureActionScope>;
     let outcome: Pick<SupervisorCliResult, 'exitCode' | 'usage' | 'error'> | undefined;
     try {
+      const workerId = message.workerId;
+      if (!workerId) throw new Error('监工咨询缺少工人编号');
+      const slot = requestWorkerSlot(workerId, () => store.getWorker(workerId)?.maxConcurrency);
+      release = await slot.ready;
+      actionScope = captureActionScope(taskId);
+      // 在取得名额后读取最新工人状态和目标工作树，避免沿用排队前的现场。
       options = this.options.prepare(message, ({ text }) => {
         if (!text || this.active.get(taskId) !== current) return;
         this.publishSteerCapability(current);
         current.partialText += text;
         this.options.emit('chatDelta', { ...this.nextEvent(message), text });
       });
+      if (options.worker.engine !== 'codex') {
+        snapshot = await openReadonlyCopy(options.cwd, JSON.stringify([taskId, workerId, message.subtaskId]));
+        const latest = this.options.prepare(message, options.onText);
+        if (latest.cwd !== options.cwd || latest.worker.engine !== options.worker.engine) {
+          throw new Error('准备副本时监工或目标工作树已变更，请重新咨询');
+        }
+        options = {
+          ...latest, cwd: snapshot.cwd,
+          prompt: '当前目录是现场文件副本，已排除隐藏文件、链接、常见凭证及构建缓存。仅在副本内分析，不要访问原目录。\n\n' + latest.prompt,
+        };
+      }
       current.cli = (this.options.start ?? startSupervisorCli)(options);
       this.publishSteerCapability(current);
       if (current.steer === 'starting') {
@@ -380,12 +403,22 @@ export class SupervisorChat {
           this.options.log(message, `监工用量记录失败：${String(error)}`);
         }
       }
-      clearInterval(readiness);
-      current.steer = 'ending';
-      await Promise.allSettled(current.pending);
-      if (current.cli) await current.cli.dispose().catch((error: unknown) => {
-        this.options.log(message, `监工进程清理失败：${String(error)}`);
-      });
+      try {
+        clearInterval(readiness);
+        current.steer = 'ending';
+        await Promise.allSettled(current.pending);
+        if (current.cli) await current.cli.dispose().catch((error: unknown) => {
+          this.options.log(message, `监工进程清理失败：${String(error)}`);
+        });
+      } finally {
+        try {
+          await snapshot?.close().catch((error: unknown) => {
+            this.options.log(message, `监工现场副本清理失败：${String(error)}`);
+          });
+        } finally {
+          release?.();
+        }
+      }
     }
 
     const waiter = this.waiters.get(message.id);
@@ -394,7 +427,7 @@ export class SupervisorChat {
       if (!saved?.assistantMessage) throw new Error('无法保存监工咨询终态');
       this.active.delete(taskId);
       this.publishUser(saved.userMessage, { assistantMessageId: saved.assistantMessage.id });
-      this.options.emit('message', this.options.finalMessage(saved.assistantMessage));
+      this.options.emit('message', this.options.finalMessage(saved.assistantMessage, actionScope));
       if (status === 'completed') waiter?.resolve(saved.assistantMessage);
       else waiter?.reject(new ChatRequestError(502, content));
     } catch (error) {
