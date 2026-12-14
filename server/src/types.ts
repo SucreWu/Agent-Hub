@@ -432,13 +432,16 @@ export interface SiyuanTaskGroup {
   notebookId: string;
 }
 
+/** 推送冲突的原因，供调用方决定是否可提供强制推送。 */
+export type SiyuanConflictType = 'bodyMismatch' | 'concurrent' | 'targetOwnership';
+
 /** 需要核对远端结果的文档创建记录。 */
 export interface SiyuanPendingCreate {
   /** 创建前预留的远端文档 ID，旧记录可能缺少。 */
   docId?: string;
   path: string;
   markdownDigest: string;
-  /** 创建时正文的规范化摘要，用于核对经过思源重排的旧版本。 */
+  /** 创建时正文的版本化规范摘要，用于核对经过思源重排的旧版本。 */
   canonicalDigest?: string;
   createdAt: string;
 }
@@ -448,6 +451,8 @@ export interface SiyuanTaskBinding extends SiyuanTaskGroup {
   /** 尚未绑定远端文档时为空。 */
   docId: string | null;
   pendingCreate: SiyuanPendingCreate | null;
+  /** 旧关联保留期间，新笔记本中待核验的创建记录。 */
+  pendingReplacement?: (SiyuanPendingCreate & { notebookId: string }) | null;
   /** 上一次成功推送后远端正文的摘要，尚未取得时为空。 */
   lastPushedDigest: string | null;
   /** 上一次成功推送的本地正文摘要，旧绑定可能没有记录。 */

@@ -40,6 +40,9 @@ interface RemoteOptions {
   createResponseLost?: boolean;
   locationDelay?: number;
   titleDelay?: number;
+  staleExports?: number;
+  editBeforeWrite?: '正文' | '属性';
+  source?: (body: string) => string;
 }
 
 async function setup(t: TestContext, initialBody: string, options: RemoteOptions = {}) {
@@ -47,6 +50,9 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
   let currentId = options.missing ? null : docId;
   let remainingLocationDelay = 0;
   let remainingTitleDelay = 0;
+  let staleBody = initialBody;
+  let staleExports = 0;
+  let sourceReads = 0;
   const hPath = options.path ?? path;
   const actualNotebook = options.notebook ?? notebook;
   const updates: unknown[] = [];
@@ -67,9 +73,19 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
         data = currentId && input.id === currentId && remainingLocationDelay-- <= 0
           ? { notebook: actualNotebook, path: '/' + currentId + '.sy' } : null;
         break;
-      case '/api/export/exportMdContent':
+      case '/api/export/exportMdContent': {
         exportedIds.push(input.id);
-        data = { hPath, content: options.export?.(body) ?? exportMarkdown(body, hPath) };
+        const visible = staleExports-- > 0 ? staleBody : body;
+        data = { hPath, content: options.export?.(visible) ?? exportMarkdown(visible, hPath) };
+        break;
+      }
+      case '/api/block/getBlockKramdown':
+        if (++sourceReads === 1 && options.editBeforeWrite === '正文') body += '\n\n人工并发编辑';
+        data = {
+          id: input.id,
+          kramdown: (options.source?.(body) ?? body) +
+            (sourceReads > 1 && options.editBeforeWrite === '属性' ? '\n{: custom-review="人工核对"}' : ''),
+        };
         break;
       case '/api/filetree/createDocByParent':
         creates.push(input);
@@ -77,6 +93,7 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
         body = input.markdown;
         remainingLocationDelay = options.locationDelay ?? 0;
         remainingTitleDelay = options.titleDelay ?? 0;
+        staleExports = options.staleExports ?? 0;
         if (options.createResponseLost) {
           response.destroy();
           return;
@@ -85,6 +102,8 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
         break;
       case '/api/block/updateBlock':
         updates.push(input);
+        staleBody = body;
+        staleExports = options.staleExports ?? 0;
         if (options.write !== '未落地') body = input.data;
         if (options.write === '写入异文') body += '\n\n其他正文';
         if (options.write === '回包丢失') {
@@ -117,7 +136,7 @@ async function setup(t: TestContext, initialBody: string, options: RemoteOptions
   };
   const push = (input = task, options?: { force: boolean }) =>
     client.pushTaskDoc(input, binding, () => assert.fail('重试不得重新预留文档'), options);
-  return { push, updates, creates, exportedIds, binding, client };
+  return { push, updates, creates, exportedIds, binding, client, remoteBody: () => body };
 }
 
 const expectedResult = { docId, path, lastPushedDigest: digest(exportMarkdown(latest, path, false)) };
@@ -139,7 +158,7 @@ test('待确认正文仍为旧版本时向预留文档写入一次完整的最�
   const remote = await setup(t, previous);
   assert.deepEqual(await remote.push(), expectedResult);
   assert.deepEqual(remote.updates, [expectedUpdate]);
-  assert.deepEqual(remote.exportedIds, [docId, docId]);
+  assert.deepEqual(remote.exportedIds, [docId, docId, docId]);
 });
 
 test('待确认正文已经是最新版本时直接返回导出摘要', async (t) => {
@@ -160,14 +179,14 @@ test('更新已经落地但连接中断时按回读的正文返回成功', async
   const remote = await setup(t, previous, { write: '回包丢失' });
   assert.deepEqual(await remote.push(), expectedResult);
   assert.deepEqual(remote.updates, [expectedUpdate]);
-  assert.deepEqual(remote.exportedIds, [docId, docId]);
+  assert.deepEqual(remote.exportedIds, [docId, docId, docId]);
 });
 
 test('更新返回 HTTP 成功但仍读到旧正文时报告冲突', async (t) => {
   const remote = await setup(t, previous, { write: '未落地' });
   await assert.rejects(remote.push(), isConflict);
   assert.deepEqual(remote.updates, [expectedUpdate]);
-  assert.deepEqual(remote.exportedIds, [docId, docId]);
+  assert.equal(remote.exportedIds.length, 6);
 });
 
 test('目标路径被其他文档占用时拒绝推送', async (t) => {
@@ -371,6 +390,15 @@ test('导出缺少标题包装时保留人工新增的第一个标题', async (t
   assert.deepEqual(remote.updates, []);
 });
 
+test('转义的文字链接与实际 Markdown 链接正文不同', async (t) => {
+  const input = { ...task, requirement: '\\[说明](https://example.com/doc)' };
+  const remote = await setup(t, latest.replace(task.requirement, '[说明](https://example.com/doc)'));
+  const pendingCreate = { ...remote.binding.pendingCreate!, markdownDigest: siyuanTaskInputDigest(input) };
+  await assert.rejects(remote.client.pushTaskDoc(input, { ...remote.binding, pendingCreate },
+    () => assert.fail('不得重新预留')), { statusCode: 409, conflictType: 'bodyMismatch' });
+  assert.deepEqual(remote.updates, []);
+});
+
 test('显式强制推送可覆盖旧待确认正文，仍拒绝无关同名文档', async (t) => {
   const remote = await setup(t, previous + '\n\n人工修改');
   await assert.rejects(remote.push(task, { force: false }), isConflict);
@@ -420,4 +448,115 @@ test('写入成功但回读到另一份正文仍视为冲突', async (t) => {
   const remote = await setup(t, previous, { write: '写入异文' });
   await assert.rejects(remote.push(), isConflict);
   assert.deepEqual(remote.updates, [expectedUpdate]);
+});
+
+test('更新后读取到短暂陈旧的正文时只重试回读，写入仍执行一次', async (t) => {
+  const remote = await setup(t, previous, { staleExports: 2 });
+  assert.deepEqual(await remote.push(), expectedResult);
+  assert.deepEqual(remote.updates, [expectedUpdate]);
+  assert.equal(remote.exportedIds.length, 5);
+});
+
+test('创建后索引可见但正文仍为空时回读同一份文档', async (t) => {
+  const remote = await setup(t, '', { missing: true, staleExports: 1 });
+  let pending: SiyuanPendingCreate | undefined;
+  const result = await remote.client.pushTaskDoc(task, { ...remote.binding, pendingCreate: null }, (value) => {
+    pending = value;
+  });
+  assert.equal(result.docId, pending?.docId);
+  assert.equal(remote.creates.length, 1);
+  assert.deepEqual(remote.exportedIds, [result.docId, result.docId]);
+});
+
+test('旧版原始导出摘要可按原格式核对，随后保存新的摘要格式', async (t) => {
+  const wrapped = (body: string) => '\uFEFF\n---\ndate: 2026-12-10\ntitle: 样本\nlastmod: 2026-12-10T09:00:00Z\n---\n' + body;
+  const remote = await setup(t, latest, { export: wrapped });
+  const binding = {
+    ...remote.binding, pendingCreate: null, docId, lastPushedDigest: digest(wrapped(latest)),
+    lastPushedInputDigest: siyuanTaskInputDigest(task),
+  };
+  const result = await remote.client.pushTaskDoc(task, binding, () => assert.fail('已绑定文档不得预留'));
+  assert.equal(result.lastPushedDigest, digest(wrapped(latest).replace('lastmod: 2026-12-10T09:00:00Z\n', '')));
+  assert.deepEqual(remote.updates, []);
+});
+
+test('待确认恢复保留人工属性和有序列表的起始编号', async (t) => {
+  const listTask = { ...task, requirement: '3. 第一项\n4. 第二项' };
+  const input = latest.replace(task.requirement, listTask.requirement);
+  const cases = [
+    input.replace('3. 第一项\n4. 第二项', '1. 第一项\n2. 第二项'),
+    input.replace('3. 第一项', '3. 第一项\n   {: custom-review="人工核对"}'),
+    input.replace('3. 第一项', '3. **第一项**{: style="color: red"}'),
+  ];
+  for (const body of cases) {
+    const remote = await setup(t, body);
+    const pendingCreate = { ...remote.binding.pendingCreate!, markdownDigest: siyuanTaskInputDigest(listTask) };
+    await assert.rejects(
+      remote.client.pushTaskDoc(listTask, { ...remote.binding, pendingCreate }, () => assert.fail('不得重新预留')),
+      (error: unknown) => isConflict(error) && (error as SiyuanError).conflictType === 'bodyMismatch',
+    );
+    assert.deepEqual(remote.updates, []);
+    assert.equal(remote.remoteBody(), body);
+  }
+});
+
+test('普通推送通过 Kramdown 识别导出正文中省略的人工块属性', async (t) => {
+  const remote = await setup(t, previous, {
+    source: (body) => body + '\n**标注{: custom-review="人工核对"}**',
+  });
+  await assert.rejects(remote.push(), { statusCode: 409, conflictType: 'bodyMismatch' });
+  assert.equal(remote.remoteBody(), previous);
+  assert.deepEqual(remote.updates, []);
+  assert.deepEqual(await remote.push(task, { force: true }), expectedResult);
+});
+
+test('重推前发现远端正文或源属性发生并发变更时不执行更新', async (t) => {
+  for (const force of [false, true]) {
+    for (const editBeforeWrite of ['正文', '属性'] as const) {
+      const remote = await setup(t, previous, { editBeforeWrite });
+      await assert.rejects(remote.push(task, { force }), { statusCode: 409, conflictType: 'concurrent' });
+      assert.deepEqual(remote.updates, []);
+      assert.equal(remote.remoteBody(), editBeforeWrite === '正文' ? previous + '\n\n人工并发编辑' : previous);
+    }
+  }
+});
+
+test('T-015 至 T-022 真实只读样本的脱敏回归', async (t) => {
+  // 保留实测的排版重排、历史模板差异和正文冲突，替换任务正文及远端标识。
+  const cases = [
+    { id: 'T-015', requirement: '1. **检查 `模块` 执行结果**', export: '1. **检查** **\u200B`模块`\u200B** **执行结果**' },
+    { id: 'T-016', requirement: '打开 **设置入口**。', export: '打开  **设置入口** 。' },
+    { id: 'T-017', requirement: '仅核对表头\n\n| 项目 | 结果 |\n|---|---|\n| 甲 | 通过 |',
+      export: '仅核对表头\n\n|项目|结果|\n| -----| -------|\n|甲|通过|' },
+    { id: 'T-018', requirement: '重新检查 `命令甲`。', export: '重新检查 `命令乙`。', conflict: true },
+    { id: 'T-019', requirement: '**核对 `配置`**：环境就绪\n下一项', export: '**核对** **`配置`**：环境就绪  \n下一项' },
+    { id: 'T-020', requirement: '原有验收步骤', export: '原有验收步骤', report: '旧验收报告 `检查命令`', conflict: true },
+    { id: 'T-021', requirement: '保留交付记录', export: '保留交付记录', report: '旧分支 `旧提交`', conflict: true },
+    { id: 'T-022', requirement: '保留 `时间格式`。', export: '保留 \u200B`时间格式`\u200B。', report: '' },
+  ];
+  for (const sample of cases) {
+    await t.test(sample.id, async (child) => {
+      const originalTask = { ...task, id: sample.id, requirement: sample.requirement, summaryReport: sample.report ?? task.summaryReport };
+      const currentTask = { ...originalTask, approvalSnapshot: null, summaryReport: task.summaryReport };
+      const original = latest.replace(task.id, sample.id).replace(task.requirement, sample.requirement)
+        .replace('\n\n## 验收报告\n\n' + task.summaryReport,
+          originalTask.summaryReport ? '\n\n## 验收报告\n\n' + originalTask.summaryReport : '');
+      assert.equal(digest(original), siyuanTaskInputDigest(originalTask));
+      const exported = original.replace(sample.requirement, sample.export)
+        .replace(/(## 验收报告\n\n[^`\n]*)(`[^`]+`)/, '$1\u200B$2\u200B');
+      const target = '/' + sample.id + '-任务推送';
+      const remote = await setup(child, exported, { path: target });
+      const binding = { ...remote.binding, pendingCreate: { ...remote.binding.pendingCreate!, path: target, markdownDigest: digest(original) } };
+      const push = () => remote.client.pushTaskDoc(currentTask, binding, () => assert.fail('已有预留文档'));
+      if (sample.conflict) {
+        await assert.rejects(push(), { statusCode: 409, conflictType: 'bodyMismatch' });
+        assert.equal(remote.remoteBody(), exported);
+        assert.equal(remote.updates.length, 0);
+      } else {
+        assert.equal((await push()).docId, docId);
+        assert.equal(remote.updates.length, 1);
+        assert.match(remote.remoteBody(), /## 历史交付/);
+      }
+    });
+  }
 });
