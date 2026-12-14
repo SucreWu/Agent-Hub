@@ -5,6 +5,8 @@ import type { ReviewVerdict, SubtaskRecord, TaskGitResources, TaskRecord, Worker
 
 export const REVIEW_FORMAT = [
   '这是阻断性只读验收，禁止修改、提交或生成任何文件。请逐项核对实现和验收证据。',
+  '严格区分阻断项与非阻断建议：仅将违反任务需求/验收条件、测试或构建失败、明确回归或高危安全缺陷列入 blockers 并给 REJECT。',
+  '外部系统协议固有限制（如缺少原子 CAS/ETag）、极端理论竞态、与需求权衡相悖的过度苛求及改进建议不得阻断验收，写入 summary 即可，确认必需项通过后应给出 PASS。',
   '最后单独输出一行 JSON。通过示例：{"verdict":"PASS","summary":"说明实际检查的内容和证据","blockers":[]}。',
   '拒绝示例：{"verdict":"REJECT","summary":"说明拒绝原因","blockers":["阻塞项与责任子任务"]}。',
   '证据不足时 verdict 为 UNKNOWN。只在确认所有必需项通过后给出 PASS。',

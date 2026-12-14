@@ -1222,9 +1222,14 @@ export default function App() {
   const retryIds = batchMatchesFilter
     ? failedResults.filter(({ taskId }) => matchedIds.has(taskId)).map(({ taskId }) => taskId)
     : [];
+  const conflictRetryIds = retryIds.filter((taskId) => {
+    const result = failedResults.find((item) => item.taskId === taskId);
+    if (result?.conflictType) return result.conflictType === 'bodyMismatch';
+    return result?.conflict === true || Boolean(result?.message?.includes('请先核对'));
+  });
   const canBatch = Boolean(repoName && currentList && !currentList.error && tasks.length && !movingTaskId && !batchPending);
 
-  const runBatch = async (run: BatchRun, ids: string[]) => {
+  const runBatch = async (run: BatchRun, ids: string[], options?: { force?: boolean }) => {
     if (!canBatch || batching.current || moving.current || ids.length === 0) return;
     batching.current = true;
     closeGroupMenu();
@@ -1243,7 +1248,7 @@ export default function App() {
       for (let index = 0; index < ids.length; index += batchLimit) {
         const taskIds = ids.slice(index, index + batchLimit);
         try {
-          const response = await batchSyncSiyuan({ repoId: run.filter.repoId, direction: run.direction, taskIds });
+          const response = await batchSyncSiyuan({ repoId: run.filter.repoId, direction: run.direction, taskIds, force: options?.force });
           const returned = new Map(response.results.map((result) => [result.taskId, result]));
           for (const taskId of taskIds) {
             results.set(taskId, returned.get(taskId) ?? { taskId, status: 'failed', message: '服务未返回该任务的同步结果' });
@@ -1380,6 +1385,14 @@ export default function App() {
                           syncPanelRef.current?.focus();
                           void runBatch(batch, retryIds);
                         }}>重试当前命中的失败项（{retryIds.length}）</button>
+                      {batch.direction === 'push' && conflictRetryIds.length > 0 && (
+                        <button type="button" className="btn compact" disabled={!canBatch}
+                          onClick={() => {
+                            if (!window.confirm(`将用当前本地任务内容覆盖 ${conflictRetryIds.length} 个思源远端文档，该操作不可撤销，是否继续？`)) return;
+                            syncPanelRef.current?.focus();
+                            void runBatch(batch, conflictRetryIds, { force: true });
+                          }}>强制覆盖推送冲突项（{conflictRetryIds.length}）</button>
+                      )}
                     </>
                   )}
                 </section>

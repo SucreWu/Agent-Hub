@@ -195,7 +195,12 @@ interface ChatDeliveryReply {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, public readonly status: number, public readonly code?: string) {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string,
+    public readonly conflictType?: string,
+  ) {
     super(message);
   }
 }
@@ -226,8 +231,12 @@ export async function api<T>(
   const data = await response.json().catch(() => undefined);
   if (!response.ok) {
     const message = typeof data?.message === 'string' ? data.message : data?.error;
-    throw new ApiError(typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`,
-      response.status, typeof data?.code === 'string' ? data.code : undefined);
+    throw new ApiError(
+      typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`,
+      response.status,
+      typeof data?.code === 'string' ? data.code : undefined,
+      typeof data?.conflictType === 'string' ? data.conflictType : undefined,
+    );
   }
   if (data === undefined || (data === null && !allowNull)) throw new Error('服务返回了无效的数据');
   return data as T;
@@ -563,9 +572,21 @@ export interface SiyuanSnapshot {
 export type SiyuanBatchDirection = 'push' | 'pull';
 export type SiyuanBatchStatus = 'success' | 'skipped' | 'failed';
 
-/** 批量同步响应，逐条返回各任务的同步结果。 */
+/** 批量同步响应，逐条返回各任务的同步结果；conflict 表示失败因远端文档冲突（409）导致，可强制覆盖。 */
 export interface SiyuanBatchResult {
-  results: { taskId: string; status: SiyuanBatchStatus; message?: string }[];
+  results: {
+    taskId: string;
+    status: SiyuanBatchStatus;
+    message?: string;
+    conflict?: boolean;
+    conflictType?: 'bodyMismatch' | 'concurrent' | 'targetOwnership';
+  }[];
+}
+
+/** 单任务推送/拉取返回的思源文档信息。 */
+export interface SiyuanDocument {
+  docId: string;
+  path: string;
 }
 
 /** 拉取当前思源地址与已保存的有序分组。 */
@@ -595,10 +616,19 @@ export function fetchTaskSiyuanDocument(taskId: string): Promise<SiyuanSnapshot 
   return api<SiyuanSnapshot | null>(`/api/tasks/${encodeURIComponent(taskId)}/siyuan/document`, undefined, { allowNull: true });
 }
 
-/** 按仓库批量推送或拉取思源文档。 */
-export function batchSyncSiyuan(input: { repoId: string; direction: SiyuanBatchDirection; taskIds: string[] }) {
+/** 按仓库批量推送或拉取思源文档；force 仅在为 true 时放入请求体，用于强制覆盖远端冲突文档。 */
+export function batchSyncSiyuan(input: { repoId: string; direction: SiyuanBatchDirection; taskIds: string[]; force?: boolean }) {
+  const { repoId, direction, taskIds, force } = input;
   return api<SiyuanBatchResult>('/api/siyuan/batchSync', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify(force === true ? { repoId, direction, taskIds, force: true } : { repoId, direction, taskIds }),
+  });
+}
+
+/** 推送单个任务到思源；force 为 true 时携带 {"force":true} 请求体，强制覆盖远端冲突文档，否则不带请求体。 */
+export function pushTaskSiyuan(taskId: string, options?: { force?: boolean }) {
+  return api<SiyuanDocument>(`/api/tasks/${encodeURIComponent(taskId)}/siyuan/push`, {
+    method: 'POST',
+    body: options?.force === true ? JSON.stringify({ force: true }) : undefined,
   });
 }
